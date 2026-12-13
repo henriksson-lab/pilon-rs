@@ -1,0 +1,19 @@
+[package]
+name = "pilon-rs"
+version = "1.24.0"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "Rust translation of Pilon genome assembly improvement and variant detection"
+repository = "https://github.com/henriksson-lab/pilon-rs"
+
+[lib]
+name = "pilon"
+
+[[bin]]
+name = "pilon"
+path = "src/bin/pilon.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+noodles = { version = "0.109", features = ["bam", "bgzf", "sam", "fasta", "core"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
