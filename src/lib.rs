@@ -1,4 +1,5 @@
 //! Rust translation of Pilon 1.24.
+pub mod alignment_batch;
 pub mod assembler;
 pub mod bam_file;
 pub mod base_sum;

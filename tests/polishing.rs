@@ -139,6 +139,36 @@ fn shovill_base_mode_matches_pilon_124() -> io::Result<()> {
 fn memory_and_parallel_pileups_match_file_output() -> io::Result<()> {
     let scratch = Scratch::new()?;
     let (reference, bam_path, _) = write_fixture(&scratch.0)?;
+    use noodles::sam::alignment::Record as _;
+    use pilon::alignment_batch::{AlignmentBatch, PileupRead};
+
+    let mut bam_reader = bam::io::reader::Builder::default().build_from_path(&bam_path)?;
+    let header = bam_reader.read_header()?;
+    let mut typed = AlignmentBatch::new(header.clone());
+    for record in bam_reader.records() {
+        let record = record?;
+        let reference = record.reference_sequence_id().transpose()?.unwrap();
+        let start = usize::from(record.alignment_start().transpose()?.unwrap()) as i32;
+        let end = usize::from(record.alignment_end().transpose()?.unwrap()) as i32;
+        typed.push(
+            reference,
+            PileupRead {
+                flags: record.flags(),
+                start,
+                end,
+                insert: record.template_length(),
+                mapq: record
+                    .mapping_quality()
+                    .map_or(255, |q| i64::from(u8::from(q))),
+                same_reference: Some(reference)
+                    == record.mate_reference_sequence_id().transpose()?,
+                cigar: &record.cigar().iter().collect::<io::Result<Vec<_>>>()?,
+                bases: &record.sequence().iter().collect::<Vec<_>>(),
+                qualities: &record.quality_scores().iter().collect::<Vec<_>>(),
+            },
+        )?;
+    }
+
     let reference_bytes = fs::read(&reference)?;
     let bam_bytes: Arc<[u8]> = fs::read(&bam_path)?.into();
     let index = bam::bai::fs::read(bam_path.with_extension("bai"))?;
@@ -170,6 +200,11 @@ fn memory_and_parallel_pileups_match_file_output() -> io::Result<()> {
     assert_eq!(expected_changes,
         b"ctg:101 ctg_pilon:101 A G\nctg:131-133 ctg_pilon:131 GTA .\nctg:171 ctg_pilon:168-169 . AA\n"
     );
+
+    let typed = BamFile::from_alignments("typed reads", typed, BamType::Unpaired, ReadType::Short);
+    let from_typed = polish_in_memory(reference_bytes.as_slice(), vec![typed], &config)?;
+    assert_eq!(from_typed.fasta, expected_fasta);
+    assert_eq!(from_typed.changes, expected_changes);
 
     let collected = polish_in_memory(reference_bytes.as_slice(), vec![inputs()?], &config)?;
     assert_eq!(collected.fasta, expected_fasta);

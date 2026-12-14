@@ -24,7 +24,10 @@ use noodles::{
 };
 use sam::alignment::record::{cigar::Op, Flags};
 
-use crate::{pile_up_region::PileUpRegion, pilon::Config, region::Region, utils::pct};
+use crate::{
+    alignment_batch::AlignmentBatch, pile_up_region::PileUpRegion, pilon::Config, region::Region,
+    utils::pct,
+};
 
 pub trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
@@ -289,6 +292,14 @@ pub(crate) struct PileupCounts {
     rf: InsertSizeStats,
 }
 
+enum AlignmentSource {
+    Bam {
+        open: Box<OpenBam>,
+        index: SharedIndex,
+    },
+    Pileup(AlignmentBatch),
+}
+
 pub struct BamFile {
     pub path: PathBuf,
     pub bam_type: BamType,
@@ -304,8 +315,7 @@ pub struct BamFile {
     pub insert_unpaired: InsertSizeStats,
     pub stray_mates: MateMap,
     huge: i32,
-    open: Box<OpenBam>,
-    index: SharedIndex,
+    source: AlignmentSource,
 }
 
 impl BamFile {
@@ -353,7 +363,58 @@ impl BamFile {
         let index = SharedIndex(Arc::new(index));
         let mut reader = Self::open_indexed(open()?, index.clone())?;
         let header = Arc::new(reader.read_header()?);
-        Ok(Self {
+        Ok(Self::with_source(
+            path,
+            bam_type,
+            read_type,
+            header,
+            AlignmentSource::Bam { open, index },
+        ))
+    }
+
+    /// Use positioned alignments directly for base and small-indel polishing.
+    /// Features that recruit reads or emit raw alignments require a BAM source.
+    pub fn from_alignments(
+        label: impl Into<PathBuf>,
+        mut batch: AlignmentBatch,
+        bam_type: BamType,
+        read_type: ReadType,
+    ) -> Self {
+        batch.sort();
+        let header = Arc::new(batch.header.clone());
+        Self::with_source(
+            label.into(),
+            bam_type,
+            read_type,
+            header,
+            AlignmentSource::Pileup(batch),
+        )
+    }
+
+    pub(crate) fn validate_source(&self, config: &Config) -> io::Result<()> {
+        if matches!(self.source, AlignmentSource::Pileup(_))
+            && (config.options.dumpreads
+                || config
+                    .fix_list
+                    .iter()
+                    .any(|mode| !matches!(mode.as_str(), "snps" | "indels" | "amb")))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "typed alignments support substitutions, ambiguity, and small-indel polishing",
+            ));
+        }
+        Ok(())
+    }
+
+    fn with_source(
+        path: PathBuf,
+        bam_type: BamType,
+        read_type: ReadType,
+        header: Arc<sam::Header>,
+        source: AlignmentSource,
+    ) -> Self {
+        Self {
             path,
             bam_type,
             read_type,
@@ -368,9 +429,8 @@ impl BamFile {
             insert_unpaired: InsertSizeStats::default(),
             stray_mates: MateMap::default(),
             huge: 5 * bam_type.default_max_insert(),
-            open,
-            index,
-        })
+            source,
+        }
     }
 
     fn read_index(path: &Path) -> io::Result<Box<dyn BinningIndex + Send + Sync>> {
@@ -404,7 +464,13 @@ impl BamFile {
     }
 
     pub fn reader(&self) -> io::Result<IndexedReader> {
-        let mut reader = Self::open_indexed((self.open)()?, self.index.clone())?;
+        let AlignmentSource::Bam { open, index } = &self.source else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "expected a BAM alignment source",
+            ));
+        };
+        let mut reader = Self::open_indexed(open()?, index.clone())?;
         reader.read_header()?;
         Ok(reader)
     }
@@ -529,36 +595,58 @@ impl BamFile {
         let before = pileup.base_count;
         let coverage = pileup.coverage();
         let kind = self.read_type;
-        let header = Arc::clone(&self.header);
-        let mut reader = self.reader()?;
-        let mut last_position = 0;
         let mut counts = PileupCounts::default();
+        let mut last_position = 0;
         const PRINT_INTERVAL: i32 = 100_000;
-        Self::query(&mut reader, &header, &range, |raw| {
-            if config.options.verbose {
-                let position = raw
-                    .alignment_start()
-                    .transpose()?
-                    .map_or(0, |p| usize::from(p) as i32);
-                if position > last_position + PRINT_INTERVAL {
-                    last_position = PRINT_INTERVAL * (position / PRINT_INTERVAL);
-                    print!("...{last_position}");
+        let mut progress = |position| {
+            if config.options.verbose && position > last_position + PRINT_INTERVAL {
+                last_position = PRINT_INTERVAL * (position / PRINT_INTERVAL);
+                print!("...{last_position}");
+            }
+        };
+        let mut record_insert = |insert, reverse| {
+            if insert > 0 && insert < self.huge {
+                let stats = if reverse {
+                    &mut counts.rf
+                } else {
+                    &mut counts.fr
+                };
+                stats.add(insert);
+            }
+        };
+        if let AlignmentSource::Pileup(batch) = &self.source {
+            if let Some(id) = self
+                .header
+                .reference_sequences()
+                .get_index_of(range.name.as_bytes())
+            {
+                for read in batch.query(id, range.start, range.stop) {
+                    progress(read.start);
+                    if Self::validate_read(read.flags, config) {
+                        let reverse = read.flags.is_reverse_complemented();
+                        let insert = pileup.add_pileup_read(read, reference, kind, config);
+                        record_insert(insert, reverse);
+                    }
                 }
             }
-            if Self::validate_read(raw.flags(), config) {
-                let read = self.read_alignment(raw, config)?;
-                let insert = pileup.add_read(&read, reference, kind, config);
-                if insert > 0 && insert < self.huge {
-                    let stats = if read.reverse() {
-                        &mut counts.rf
-                    } else {
-                        &mut counts.fr
-                    };
-                    stats.add(insert);
+        } else {
+            let mut reader = self.reader()?;
+            Self::query(&mut reader, &self.header, &range, |raw| {
+                if config.options.verbose {
+                    progress(
+                        raw.alignment_start()
+                            .transpose()?
+                            .map_or(0, |p| usize::from(p) as i32),
+                    );
                 }
-            }
-            Ok(())
-        })?;
+                if Self::validate_read(raw.flags(), config) {
+                    let read = self.read_alignment(raw, config)?;
+                    let insert = pileup.add_read(&read, reference, kind, config);
+                    record_insert(insert, read.reverse());
+                }
+                Ok(())
+            })?;
+        }
         counts.bases = pileup.base_count - before;
         Ok((pileup.coverage() - coverage, counts))
     }

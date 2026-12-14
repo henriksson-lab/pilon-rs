@@ -38,6 +38,11 @@ a BAI or CSI sidecar, `BamFile::from_bytes` for shared BAM bytes and a parsed
 index, or `BamFile::from_source` for a factory that opens independent seekable
 readers. The index is held once per input and reused across queries.
 
+For `--fix bases` or ambiguity polishing, append positioned `PileupRead`
+views to an `AlignmentBatch` and pass it to `BamFile::from_alignments`.
+Pilon keeps the bases, qualities, and typed CIGARs in per-reference buffers
+and queries coordinate-sorted offsets directly.
+
 `pilon::pilon::polish_in_memory` accepts a FASTA stream and returns the
 configured FASTA and changes as bytes. To reuse caller-owned output buffers or
 write directly to streams, build a `GenomeFile` with `from_fasta` or

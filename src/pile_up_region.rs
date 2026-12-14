@@ -9,6 +9,7 @@ use std::{
 use noodles::sam::alignment::record::cigar::op::Kind;
 
 use crate::{
+    alignment_batch::PileupRead,
     bam_file::{Alignment, ReadType},
     pile_up::PileUp,
     pilon::Config,
@@ -117,11 +118,35 @@ impl PileUpRegion {
         long_read: ReadType,
         config: &Config,
     ) -> i32 {
+        self.add_pileup_read(
+            PileupRead {
+                flags: read.flags,
+                start: read.start,
+                end: read.end,
+                insert: read.insert,
+                mapq: read.mapq,
+                same_reference: read.reference == read.mate_reference,
+                cigar: &read.cigar,
+                bases: &read.bases,
+                qualities: &read.qualities,
+            },
+            reference,
+            long_read,
+            config,
+        )
+    }
+
+    pub(crate) fn add_pileup_read(
+        &mut self,
+        read: PileupRead<'_>,
+        reference: &[u8],
+        long_read: ReadType,
+        config: &Config,
+    ) -> i32 {
         let length = read.bases.len();
         let paired = read.flags.is_segmented();
         let valid = read.mapq >= config.options.minmq
-            && (!paired
-                || (read.flags.is_properly_segmented() && read.reference == read.mate_reference));
+            && (!paired || (read.flags.is_properly_segmented() && read.same_reference));
         let flank = self.trusted_flank;
         let trusted = |offset: usize| offset >= flank && offset < length.saturating_sub(flank);
         let quality = |offset: usize| {
@@ -145,7 +170,7 @@ impl PileUpRegion {
         };
         let mut read_offset = 0;
         let mut ref_offset = 0;
-        for op in &read.cigar {
+        for op in read.cigar {
             let len = op.len();
             let locus = read.start + ref_offset;
             match op.kind() {

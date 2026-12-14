@@ -152,6 +152,7 @@ impl GenomeFile {
         println!("Input genome size: {}", self.genome_size);
         let names: BTreeSet<_> = self.regions.iter().map(|(name, _)| name.clone()).collect();
         for bam in &*bams {
+            bam.validate_source(config)?;
             bam.validate_seqs(&names)?;
         }
         if config.strays() || config.fixes("circles") {
