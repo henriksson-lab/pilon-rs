@@ -12,8 +12,12 @@ name = "pilon"
 [[bin]]
 name = "pilon"
 path = "src/bin/pilon.rs"
+required-features = ["cli"]
+
+[features]
+cli = ["dep:clap"]
 
 [dependencies]
-clap = { version = "4.5", features = ["derive"] }
-noodles = { version = "0.109", features = ["bam", "bgzf", "sam", "fasta", "core"] }
+clap = { version = "4.5", features = ["derive"], optional = true }
+noodles = { version = "0.109", features = ["bam", "bgzf", "csi", "sam", "fasta", "core"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

@@ -4,16 +4,18 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{self, BufWriter, Write},
+    io::{self, BufRead, BufWriter, Write},
+    num::NonZeroUsize,
     path::Path,
     sync::Arc,
+    thread,
 };
 
 use noodles::fasta;
 
 use crate::{
     assembler::{Assembler, MIN_DEPTH},
-    bam_file::{BamFile, BamType},
+    bam_file::{BamFile, BamType, PileupCounts},
     genome_region::GenomeRegion,
     pilon::Config,
     region::Region,
@@ -31,7 +33,19 @@ pub struct GenomeFile {
 
 impl GenomeFile {
     pub fn new(path: &Path, config: &Config) -> io::Result<Self> {
-        let mut reader = fasta::io::reader::Builder.build_from_path(path)?;
+        let reader = fasta::io::reader::Builder.build_from_path(path)?;
+        Self::read_contigs(reader, config)
+    }
+
+    /// Read a FASTA stream, such as a buffered reader or a byte slice.
+    pub fn from_fasta(reader: impl BufRead, config: &Config) -> io::Result<Self> {
+        Self::read_contigs(fasta::io::Reader::new(reader), config)
+    }
+
+    fn read_contigs<R: BufRead>(
+        mut reader: fasta::io::Reader<R>,
+        config: &Config,
+    ) -> io::Result<Self> {
         let mut contigs: Vec<(String, Arc<[u8]>)> = Vec::new();
         for record in reader.records() {
             let record = record?;
@@ -39,6 +53,14 @@ impl GenomeFile {
                 .map_err(io::Error::other)?
                 .to_string();
             contigs.push((name, Arc::from(record.sequence().as_ref())));
+        }
+        Self::from_contigs(contigs, config)
+    }
+
+    /// Prepare a reference from named contigs, sharing their sequence buffers with the regions.
+    pub fn from_contigs(contigs: Vec<(String, Arc<[u8]>)>, config: &Config) -> io::Result<Self> {
+        if config.options.chunksize == 0 {
+            return Err(io::Error::other("chunksize must be positive"));
         }
         let genome_size = contigs.iter().map(|(_, seq)| seq.len() as i64).sum();
         let mut genome = Self {
@@ -109,7 +131,7 @@ impl GenomeFile {
     }
 
     pub fn write_fasta_element(
-        writer: &mut impl Write,
+        writer: &mut (impl Write + ?Sized),
         header: &str,
         sequence: &[u8],
     ) -> io::Result<()> {
@@ -121,7 +143,12 @@ impl GenomeFile {
         Ok(())
     }
 
-    pub fn process_regions(&mut self, bams: &mut [BamFile], config: &Config) -> io::Result<()> {
+    fn polish_regions(
+        &mut self,
+        bams: &mut [BamFile],
+        config: &Config,
+        workers: NonZeroUsize,
+    ) -> io::Result<Vec<Vec<u8>>> {
         println!("Input genome size: {}", self.genome_size);
         let names: BTreeSet<_> = self.regions.iter().map(|(name, _)| name.clone()).collect();
         for bam in &*bams {
@@ -143,31 +170,115 @@ impl GenomeFile {
             || ["snps", "indels", "gaps", "local"]
                 .iter()
                 .any(|mode| config.fixes(mode));
-        for (_, regions) in &mut self.regions {
-            for region in regions {
+        let regions = self.regions.iter_mut().flat_map(|(_, regions)| regions);
+        let mut regions = regions.peekable();
+        while regions.peek().is_some() {
+            if workers.get() == 1 || cfg!(target_family = "wasm") {
+                let region = regions.next().unwrap();
                 println!("Processing {}", region.region);
                 region.initialize_pileups(config);
                 for (i, bam) in bams.iter_mut().enumerate() {
                     region.process_bam(i, bam, config)?;
                 }
-                region.post_process(bams, config);
-                if let Some(&size) = circles.get(region.name()) {
-                    if config.options.verbose {
-                        println!("{} might be a circle!", region.region);
-                    }
-                    region.close_circle(size, bams, &novel, config)?;
+                finish_region(region, bams, &circles, &novel, fix_region, config)?;
+                continue;
+            }
+
+            // Only pileups run ahead. Gap filling must see the insert statistics
+            // accumulated through the current region in reference order.
+            let batch: Vec<_> = regions.by_ref().take(workers.get()).collect();
+            let counts = thread::scope(|scope| {
+                let bams: &[BamFile] = bams;
+                let jobs = batch
+                    .into_iter()
+                    .map(|region| {
+                        thread::Builder::new().spawn_scoped(scope, move || {
+                            println!("Processing {}", region.region);
+                            region.initialize_pileups(config);
+                            let counts = bams
+                                .iter()
+                                .enumerate()
+                                .map(|(i, bam)| region.collect_bam(i, bam, config))
+                                .collect::<io::Result<Vec<PileupCounts>>>()?;
+                            Ok((region, counts))
+                        })
+                    })
+                    .collect::<io::Result<Vec<_>>>()?;
+                jobs.into_iter()
+                    .map(|job| {
+                        job.join()
+                            .map_err(|_| io::Error::other("Pilon pileup worker panicked"))?
+                    })
+                    .collect::<io::Result<Vec<_>>>()
+            })?;
+            for (region, counts) in counts {
+                for (bam, counts) in bams.iter_mut().zip(counts) {
+                    bam.merge_pileup_counts(counts);
                 }
-                if fix_region {
-                    region.identify_and_fix_issues(bams, &novel, config)?;
-                }
-                if !config.options.vcf {
-                    region.finalize_pileups();
-                }
-                println!("{} log:", region.region);
-                println!("Finished processing {}", region.region);
+                finish_region(region, bams, &circles, &novel, fix_region, config)?;
             }
         }
 
+        Ok(novel)
+    }
+
+    fn writes_fasta(config: &Config) -> bool {
+        ["snps", "indels", "gaps", "local", "novel"]
+            .iter()
+            .any(|mode| config.fixes(mode))
+    }
+
+    /// Polish the reference and send FASTA and changes to caller-owned writers.
+    /// The corresponding options control which writers receive output.
+    /// VCF and tracks are available through the file-based API.
+    /// Each run requires a fresh reference and fresh alignment inputs.
+    pub fn polish_into(
+        &mut self,
+        bams: &mut [BamFile],
+        config: &Config,
+        fasta: &mut dyn Write,
+        changes: &mut dyn Write,
+    ) -> io::Result<()> {
+        self.polish_into_with_workers(bams, config, fasta, changes, NonZeroUsize::MIN)
+    }
+
+    /// Polish using at most one region of simultaneous pileup work per worker.
+    /// Additional workers increase peak memory. Corrections and output remain ordered.
+    pub fn polish_into_with_workers(
+        &mut self,
+        bams: &mut [BamFile],
+        config: &Config,
+        fasta: &mut dyn Write,
+        changes: &mut dyn Write,
+        workers: NonZeroUsize,
+    ) -> io::Result<()> {
+        if config.options.vcf || config.options.tracks || config.options.dumpreads {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "VCF, tracks, and SAM debug dumps require the file-based output API",
+            ));
+        }
+        if bams.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no alignment inputs supplied",
+            ));
+        }
+        let novel = self.polish_regions(bams, config, workers)?;
+        self.write_results(
+            &novel,
+            config,
+            Self::writes_fasta(config).then_some(fasta),
+            config.options.changes.then_some(changes),
+            None,
+            None,
+        )?;
+        self.coverage_summary(bams);
+        Ok(())
+    }
+
+    pub fn process_regions(&mut self, bams: &mut [BamFile], config: &Config) -> io::Result<()> {
+        let novel = self.polish_regions(bams, config, NonZeroUsize::MIN)?;
         let changes_path = config.output_file(".changes");
         let fasta_path = config.output_file(".fasta");
         let vcf_path = config.output_file(".vcf");
@@ -176,12 +287,10 @@ impl GenomeFile {
             .changes
             .then(|| File::create(&changes_path).map(BufWriter::new))
             .transpose()?;
-        let mut fasta = ["snps", "indels", "gaps", "local", "novel"]
-            .iter()
-            .any(|mode| config.fixes(mode))
+        let mut fasta = Self::writes_fasta(config)
             .then(|| File::create(&fasta_path).map(BufWriter::new))
             .transpose()?;
-        let mut vcf = config
+        let vcf = config
             .options
             .vcf
             .then(|| {
@@ -195,6 +304,30 @@ impl GenomeFile {
             })
             .transpose()?;
 
+        self.write_results(
+            &novel,
+            config,
+            fasta.as_mut().map(|writer| writer as &mut dyn Write),
+            changes.as_mut().map(|writer| writer as &mut dyn Write),
+            vcf,
+            Some((&fasta_path, &changes_path, &vcf_path)),
+        )?;
+        self.coverage_summary(bams);
+        if config.options.tracks {
+            Tracks::new(self, config).standard_tracks()?;
+        }
+        Ok(())
+    }
+
+    fn write_results(
+        &mut self,
+        novel: &[Vec<u8>],
+        config: &Config,
+        mut fasta: Option<&mut dyn Write>,
+        mut changes: Option<&mut dyn Write>,
+        mut vcf: Option<Vcf>,
+        paths: Option<(&Path, &Path, &Path)>,
+    ) -> io::Result<()> {
         for (name, regions) in &mut self.regions {
             let separator = if !name.contains('|') {
                 "_"
@@ -207,46 +340,57 @@ impl GenomeFile {
             let mut offset = 0;
             for region in &mut *regions {
                 if let Some(vcf) = vcf.as_mut() {
-                    println!("Writing {} VCF to {}", region.region, vcf_path.display());
+                    if let Some((_, _, path)) = paths {
+                        println!("Writing {} VCF to {}", region.region, path.display());
+                    }
                     region.write_vcf(vcf, config)?;
                     region.finalize_pileups();
                 }
-                if let Some(changes) = changes.as_mut() {
-                    println!(
-                        "Writing {} changes to {}",
-                        region.region,
-                        changes_path.display()
-                    );
+                if let Some(changes) = changes.as_deref_mut() {
+                    if let Some((_, path, _)) = paths {
+                        println!("Writing {} changes to {}", region.region, path.display());
+                    }
                     region.write_changes(changes, &new_name, offset)?;
                     offset += region.bases.len() as i32 - region.size() as i32;
                 }
             }
-            if let Some(fasta) = fasta.as_mut() {
-                println!("Writing updated {new_name} to {}", fasta_path.display());
-                let sequence: Vec<_> = regions
-                    .iter()
-                    .flat_map(|region| region.bases.iter().copied())
-                    .collect();
-                Self::write_fasta_element(fasta, &new_name, &sequence)?;
+            if let Some(fasta) = fasta.as_deref_mut() {
+                if let Some((path, _, _)) = paths {
+                    println!("Writing updated {new_name} to {}", path.display());
+                }
+                writeln!(fasta, ">{new_name}")?;
+                let mut column = 0;
+                for region in regions {
+                    let mut bases = region.bases.as_slice();
+                    while !bases.is_empty() {
+                        let amount = (80 - column).min(bases.len());
+                        fasta.write_all(&bases[..amount])?;
+                        bases = &bases[amount..];
+                        column += amount;
+                        if column == 80 {
+                            writeln!(fasta)?;
+                            column = 0;
+                        }
+                    }
+                }
+                if column != 0 {
+                    writeln!(fasta)?;
+                }
             }
         }
-        if let Some(mut fasta) = fasta {
+        if let Some(fasta) = fasta {
             for (i, contig) in novel.iter().enumerate() {
                 let header = format!("pilon_novel_{:03}", i + 1);
                 println!("Appending {header} length {}", contig.len());
-                Self::write_fasta_element(&mut fasta, &header, contig)?;
+                Self::write_fasta_element(fasta, &header, contig)?;
             }
             fasta.flush()?;
         }
         if let Some(vcf) = vcf {
             vcf.close()?;
         }
-        if let Some(mut changes) = changes {
+        if let Some(changes) = changes {
             changes.flush()?;
-        }
-        self.coverage_summary(bams);
-        if config.options.tracks {
-            Tracks::new(self, config).standard_tracks()?;
         }
         Ok(())
     }
@@ -345,4 +489,30 @@ impl GenomeFile {
             _ => self.parse_target_string(value),
         }
     }
+}
+
+fn finish_region(
+    region: &mut GenomeRegion,
+    bams: &[BamFile],
+    circles: &BTreeMap<String, i32>,
+    novel: &[Vec<u8>],
+    fix_region: bool,
+    config: &Config,
+) -> io::Result<()> {
+    region.post_process(bams, config);
+    if let Some(&size) = circles.get(region.name()) {
+        if config.options.verbose {
+            println!("{} might be a circle!", region.region);
+        }
+        region.close_circle(size, bams, novel, config)?;
+    }
+    if fix_region {
+        region.identify_and_fix_issues(bams, novel, config)?;
+    }
+    if !config.options.vcf {
+        region.finalize_pileups();
+    }
+    println!("{} log:", region.region);
+    println!("Finished processing {}", region.region);
+    Ok(())
 }

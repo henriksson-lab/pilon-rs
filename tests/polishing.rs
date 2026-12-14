@@ -1,14 +1,23 @@
 use std::{
     fs::{self, File},
     io::{self, Cursor},
-    path::PathBuf,
-    process::Command,
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(feature = "cli")]
+use std::process::Command;
 
 use noodles::{
     bam,
     sam::{self, alignment::io::Write as _},
+};
+use pilon::{
+    bam_file::{BamFile, BamType, ReadType},
+    genome_file::GenomeFile,
+    pilon::{polish_in_memory, Config, Options},
 };
 
 struct Scratch(PathBuf);
@@ -31,11 +40,9 @@ impl Drop for Scratch {
     }
 }
 
-#[test]
-fn shovill_base_mode_matches_pilon_124() -> io::Result<()> {
-    let scratch = Scratch::new()?;
-    let reference = scratch.0.join("ref.fa");
-    let bam_path = scratch.0.join("reads.bam");
+fn write_fixture(dir: &Path) -> io::Result<(PathBuf, PathBuf, String)> {
+    let reference = dir.join("ref.fa");
+    let bam_path = dir.join("reads.bam");
     let original = "ACGT".repeat(80);
     fs::write(&reference, format!(">ctg\n{original}\n"))?;
 
@@ -68,6 +75,14 @@ fn shovill_base_mode_matches_pilon_124() -> io::Result<()> {
     }
     bam::bai::fs::write(bam_path.with_extension("bai"), &bam::fs::index(&bam_path)?)?;
 
+    Ok((reference, bam_path, original))
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn shovill_base_mode_matches_pilon_124() -> io::Result<()> {
+    let scratch = Scratch::new()?;
+    let (reference, bam_path, original) = write_fixture(&scratch.0)?;
     let output = Command::new(env!("CARGO_BIN_EXE_pilon"))
         .arg("--genome")
         .arg(&reference)
@@ -117,5 +132,78 @@ fn shovill_base_mode_matches_pilon_124() -> io::Result<()> {
         .lines()
         .any(|line| line.starts_with("ctg\t170\t.\tC\tCAA\t")));
     assert!(scratch.0.join("pilonPilon.bed").is_file());
+    Ok(())
+}
+
+#[test]
+fn memory_and_parallel_pileups_match_file_output() -> io::Result<()> {
+    let scratch = Scratch::new()?;
+    let (reference, bam_path, _) = write_fixture(&scratch.0)?;
+    let reference_bytes = fs::read(&reference)?;
+    let bam_bytes: Arc<[u8]> = fs::read(&bam_path)?.into();
+    let index = bam::bai::fs::read(bam_path.with_extension("bai"))?;
+    let inputs = || {
+        BamFile::from_bytes(
+            "reads in memory",
+            bam_bytes.clone(),
+            index.clone(),
+            BamType::Unpaired,
+            ReadType::Short,
+        )
+    };
+    let config = Config::new(
+        Options {
+            genome: Some(reference.clone()),
+            outdir: Some(scratch.0.clone()),
+            changes: true,
+            fix: vec!["bases".into()],
+            minmq: 60,
+            minqual: 3,
+            chunksize: 160,
+            ..Options::default()
+        },
+        Vec::new(),
+    )?;
+    pilon::pilon::run(&config, [(bam_path, BamType::Unpaired, ReadType::Short)])?;
+    let expected_fasta = fs::read(scratch.0.join("pilon.fasta"))?;
+    let expected_changes = fs::read(scratch.0.join("pilon.changes"))?;
+    assert_eq!(expected_changes,
+        b"ctg:101 ctg_pilon:101 A G\nctg:131-133 ctg_pilon:131 GTA .\nctg:171 ctg_pilon:168-169 . AA\n"
+    );
+
+    let collected = polish_in_memory(reference_bytes.as_slice(), vec![inputs()?], &config)?;
+    assert_eq!(collected.fasta, expected_fasta);
+    assert_eq!(collected.changes, expected_changes);
+
+    let mut genome = GenomeFile::from_fasta(reference_bytes.as_slice(), &config)?;
+    let mut fasta = Vec::new();
+    let mut changes = Vec::new();
+    let mut parallel_bams = [inputs()?];
+    genome.polish_into_with_workers(
+        &mut parallel_bams,
+        &config,
+        &mut fasta,
+        &mut changes,
+        NonZeroUsize::new(2).unwrap(),
+    )?;
+    assert_eq!(fasta, expected_fasta);
+    assert_eq!(changes, expected_changes);
+
+    let mut genome = GenomeFile::from_fasta(reference_bytes.as_slice(), &config)?;
+    let mut serial_bams = [inputs()?];
+    genome.polish_into(&mut serial_bams, &config, &mut io::sink(), &mut io::sink())?;
+    let serial = &serial_bams[0];
+    let parallel = &parallel_bams[0];
+    assert!(serial.base_count > 0);
+    assert_eq!(serial.base_count, parallel.base_count);
+    assert!(serial.insert_fr.count > 0);
+    for (serial_stats, parallel_stats) in [
+        (&serial.insert_fr, &parallel.insert_fr),
+        (&serial.insert_rf, &parallel.insert_rf),
+    ] {
+        assert_eq!(serial_stats.count, parallel_stats.count);
+        assert_eq!(serial_stats.sum, parallel_stats.sum);
+        assert_eq!(serial_stats.sum_sq, parallel_stats.sum_sq);
+    }
     Ok(())
 }

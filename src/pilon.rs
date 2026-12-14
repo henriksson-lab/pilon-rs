@@ -1,135 +1,188 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Rust translation of Pilon 1.24 Pilon.scala (2026-12-13).
 
-use std::{io, path::PathBuf, process::ExitCode};
+#[cfg(feature = "cli")]
+use std::process::ExitCode;
+use std::{io, path::PathBuf};
 
+#[cfg(feature = "cli")]
+use crate::version::VERSION;
+#[cfg(feature = "cli")]
 use clap::{CommandFactory, FromArgMatches, Parser};
 
 use crate::{
     bam_file::{BamFile, BamType, ReadType},
     genome_file::GenomeFile,
-    version::VERSION,
 };
 
 pub const FIX_CHOICES: &[&str] = &["snps", "indels", "gaps", "local"];
 pub const EXPERIMENTAL_FIX_CHOICES: &[&str] = &["amb", "breaks", "circles", "novel", "scaffolds"];
 pub const MIN_MIN_DEPTH: i64 = 5;
 
-#[derive(Clone, Debug, Parser)]
-#[command(
-    name = "pilon",
-    disable_version_flag = true,
-    about = "Improve a genome assembly and detect variants using aligned reads"
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "cli", derive(Parser))]
+#[cfg_attr(
+    feature = "cli",
+    command(
+        name = "pilon",
+        disable_version_flag = true,
+        about = "Improve a genome assembly and detect variants using aligned reads"
+    )
 )]
 pub struct Options {
     /// Print the Pilon release version.
-    #[arg(long, short = 'V')]
+    #[cfg_attr(feature = "cli", arg(long, short = 'V'))]
     pub version: bool,
     /// Draft genome assembly in FASTA format.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub genome: Option<PathBuf>,
     /// Indexed BAM of paired-end fragment reads aligned to the draft.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub frags: Vec<PathBuf>,
     /// Indexed BAM of aligned mate-pair reads.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub jumps: Vec<PathBuf>,
     /// Indexed BAM of aligned unpaired reads.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub unpaired: Vec<PathBuf>,
     /// Indexed BAM to classify by library type during the scan.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub bam: Vec<PathBuf>,
     /// Indexed BAM of aligned PacBio reads.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub pacbio: Vec<PathBuf>,
     /// Indexed BAM of aligned Oxford Nanopore reads.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub nanopore: Vec<PathBuf>,
     /// Prefix for output files.
-    #[arg(long, default_value = "pilon")]
+    #[cfg_attr(feature = "cli", arg(long, default_value = "pilon"))]
     pub output: String,
     /// Directory for assembly, reports, and tracks.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub outdir: Option<PathBuf>,
     /// Write a report of the changes applied to the assembly.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub changes: bool,
     /// Contigs or contig:start-stop ranges, supplied inline or in a file.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub targets: Option<String>,
     /// Maximum size of each processing region.
-    #[arg(long, default_value_t = 10_000_000)]
+    #[cfg_attr(feature = "cli", arg(long, default_value_t = 10_000_000))]
     pub chunksize: usize,
     /// Quality assigned to reads with missing base qualities.
-    #[arg(long, default_value_t = 10)]
+    #[cfg_attr(feature = "cli", arg(long, default_value_t = 10))]
     pub defaultqual: i8,
     /// Number of bases to ignore at each end of an aligned read.
-    #[arg(long, default_value_t = 10)]
+    #[cfg_attr(feature = "cli", arg(long, default_value_t = 10))]
     pub flank: usize,
-    #[arg(long, default_value_t = 100_000, hide = true)]
+    #[cfg_attr(feature = "cli", arg(long, default_value_t = 100_000, hide = true))]
     pub gapmargin: i32,
     /// K-mer length used for local assembly.
-    #[arg(long = "K", default_value_t = 47)]
+    #[cfg_attr(feature = "cli", arg(long = "K", default_value_t = 47))]
     pub k: usize,
     /// Minimum support to call a change, as an absolute depth or a fraction of mean coverage.
-    #[arg(long, default_value_t = 0.1)]
+    #[cfg_attr(feature = "cli", arg(long, default_value_t = 0.1))]
     pub mindepth: f64,
     /// Minimum length of a gap left open by local reassembly.
-    #[arg(long, default_value_t = 10)]
+    #[cfg_attr(feature = "cli", arg(long, default_value_t = 10))]
     pub mingap: usize,
     /// Minimum mapping quality for pileup evidence.
-    #[arg(long, default_value_t = 0)]
+    #[cfg_attr(feature = "cli", arg(long, default_value_t = 0))]
     pub minmq: i64,
     /// Minimum base quality for pileup evidence.
-    #[arg(long, default_value_t = 0)]
+    #[cfg_attr(feature = "cli", arg(long, default_value_t = 0))]
     pub minqual: i64,
     /// Select correction modes from snps, indels, gaps, local, all, none, or bases.
-    #[arg(long, allow_hyphen_values = true)]
+    #[cfg_attr(feature = "cli", arg(long, allow_hyphen_values = true))]
     pub fix: Vec<String>,
     /// Report heterozygous calls as diploid genotypes.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub diploid: bool,
     /// Use IUPAC codes for supported ambiguous bases.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub iupac: bool,
     /// Include reads marked as duplicates.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub duplicates: bool,
     /// Include reads marked as failing vendor quality control.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub nonpf: bool,
     /// Skip scanning for discordant mate pairs.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub nostrays: bool,
-    #[arg(long, hide = true)]
+    #[cfg_attr(feature = "cli", arg(long, hide = true))]
     pub oldindel: bool,
-    #[arg(long, hide = true)]
+    #[cfg_attr(feature = "cli", arg(long, hide = true))]
     pub multiclosure: bool,
     /// Write reads selected for local reassembly as SAM.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub dumpreads: bool,
     /// Write BED and WIG assembly evidence tracks.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub tracks: bool,
     /// Write a VCF file with calls and per-position evidence.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub vcf: bool,
     /// Store quality-weighted evidence in VCF instead of percentages.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub vcfqe: bool,
     /// Enable VCF output and allow local reassembly to open gaps.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub variant: bool,
     /// Print detailed processing messages.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub verbose: bool,
     /// Print diagnostic information in addition to verbose messages.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub debug: bool,
     /// Deprecated thread setting accepted for compatibility.
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub threads: Option<String>,
+}
+
+/// Algorithm defaults used by the command-line interface.
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            version: false,
+            genome: None,
+            frags: Vec::new(),
+            jumps: Vec::new(),
+            unpaired: Vec::new(),
+            bam: Vec::new(),
+            pacbio: Vec::new(),
+            nanopore: Vec::new(),
+            output: "pilon".into(),
+            outdir: None,
+            changes: false,
+            targets: None,
+            chunksize: 10_000_000,
+            defaultqual: 10,
+            flank: 10,
+            gapmargin: 100_000,
+            k: 47,
+            mindepth: 0.1,
+            mingap: 10,
+            minmq: 0,
+            minqual: 0,
+            fix: Vec::new(),
+            diploid: false,
+            iupac: false,
+            duplicates: false,
+            nonpf: false,
+            nostrays: false,
+            oldindel: false,
+            multiclosure: false,
+            dumpreads: false,
+            tracks: false,
+            vcf: false,
+            vcfqe: false,
+            variant: false,
+            verbose: false,
+            debug: false,
+            threads: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -253,6 +306,7 @@ fn add_fix(fixes: &mut Vec<String>, mode: &str) {
     }
 }
 
+#[cfg(feature = "cli")]
 pub fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().collect();
     let matches = Options::command().get_matches_from(&args);
@@ -288,6 +342,15 @@ pub fn main() -> ExitCode {
             );
         }
     }
+    if inputs.is_empty() {
+        return match Options::command().print_help() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     inputs.sort_by_key(|input| std::cmp::Reverse(input.0));
     let args = args
         .iter()
@@ -320,8 +383,10 @@ pub fn run(
         .map(|(path, kind, subtype)| BamFile::new(path, kind, subtype))
         .collect::<io::Result<_>>()?;
     if inputs.is_empty() {
-        Options::command().print_help()?;
-        return Ok(());
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no alignment inputs supplied",
+        ));
     }
     let reference = config
         .options
@@ -332,4 +397,26 @@ pub fn run(
     let mut genome = GenomeFile::new(reference, config)?;
     println!("Fixing {}", config.fix_list.join(", "));
     genome.process_regions(&mut inputs, config)
+}
+
+/// FASTA and changes produced by a library polishing run.
+#[derive(Debug)]
+pub struct PolishedGenome {
+    pub fasta: Vec<u8>,
+    pub changes: Vec<u8>,
+}
+
+/// Polish a FASTA stream with indexed alignments and collect the enabled outputs.
+pub fn polish_in_memory(
+    reference: impl io::BufRead,
+    mut inputs: Vec<BamFile>,
+    config: &Config,
+) -> io::Result<PolishedGenome> {
+    let mut genome = GenomeFile::from_fasta(reference, config)?;
+    let mut result = PolishedGenome {
+        fasta: Vec::new(),
+        changes: Vec::new(),
+    };
+    genome.polish_into(&mut inputs, config, &mut result.fasta, &mut result.changes)?;
+    Ok(result)
 }

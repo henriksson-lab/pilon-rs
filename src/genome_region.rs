@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::{
-    bam_file::{BamFile, BamType, ReadType},
+    bam_file::{BamFile, BamType, PileupCounts, ReadType},
     bases,
     gap_filler::GapFiller,
     normal_distribution::NormalDistribution,
@@ -233,6 +233,17 @@ impl GenomeRegion {
         bam: &mut BamFile,
         config: &Config,
     ) -> io::Result<()> {
+        let counts = self.collect_bam(index, bam, config)?;
+        bam.merge_pileup_counts(counts);
+        Ok(())
+    }
+
+    pub(crate) fn collect_bam(
+        &mut self,
+        index: usize,
+        bam: &BamFile,
+        config: &Config,
+    ) -> io::Result<PileupCounts> {
         print!("{} {}: ", bam.bam_type.name(), bam.path.display());
         let pileup = self.pileup_region.as_mut().unwrap();
         let before = if bam.bam_type == BamType::Jumps {
@@ -240,7 +251,7 @@ impl GenomeRegion {
         } else {
             pileup.pileups.iter().map(|pu| pu.depth() as i32).collect()
         };
-        let coverage = bam.process(pileup, &self.contig_bases, config)?;
+        let (coverage, counts) = bam.collect_pileup(pileup, &self.contig_bases, config)?;
         println!("coverage {coverage}");
         for ((frag, prior), pu) in self
             .frag_coverage
@@ -251,7 +262,7 @@ impl GenomeRegion {
             *frag += pu.depth() as i32 - prior;
         }
         self.bams.push(index);
-        Ok(())
+        Ok(counts)
     }
 
     pub fn homo_run(&self, locus: i32) -> usize {
@@ -746,7 +757,12 @@ impl GenomeRegion {
         )
     }
 
-    pub fn write_changes(&self, out: &mut impl Write, name: &str, offset: i32) -> io::Result<()> {
+    pub fn write_changes(
+        &self,
+        out: &mut (impl Write + ?Sized),
+        name: &str,
+        offset: i32,
+    ) -> io::Result<()> {
         let mut delta = 0;
         for (loc, from, to) in self.fixes() {
             let old = Region::new(self.name(), loc, loc + from.len() as i32 - 1);

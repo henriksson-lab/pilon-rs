@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use clap::Parser;
 use pilon::{
     assembler::{Assembler, MIN_DEPTH},
     gap_filler::GapFiller,
@@ -10,7 +9,14 @@ use pilon::{
 };
 
 fn config() -> Config {
-    Config::new(Options::parse_from(["pilon", "--K", "1"]), Vec::new()).unwrap()
+    Config::new(
+        Options {
+            k: 1,
+            ..Options::default()
+        },
+        Vec::new(),
+    )
+    .unwrap()
 }
 
 fn region(reference: &[u8]) -> GenomeRegion {

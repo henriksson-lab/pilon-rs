@@ -4,21 +4,61 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{self, Write},
+    io::{self, Cursor, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use noodles::{
     bam, bgzf,
-    core::{Position, Region as QueryRegion},
+    core::{region::Interval, Position, Region as QueryRegion},
+    csi::{
+        self,
+        binning_index::{
+            index::{reference_sequence::bin::Chunk, Header},
+            ReferenceSequence,
+        },
+        BinningIndex,
+    },
     sam,
 };
 use sam::alignment::record::{cigar::Op, Flags};
 
 use crate::{pile_up_region::PileUpRegion, pilon::Config, region::Region, utils::pct};
 
-type IndexedReader = bam::io::IndexedReader<bgzf::io::Reader<File>>;
+pub trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+type BamSource = Box<dyn ReadSeek>;
+type IndexedReader = bam::io::IndexedReader<bgzf::io::Reader<BamSource>>;
+type OpenBam = dyn Fn() -> io::Result<BamSource> + Send + Sync;
+
+#[derive(Clone)]
+struct SharedIndex(Arc<dyn BinningIndex + Send + Sync>);
+
+impl BinningIndex for SharedIndex {
+    fn min_shift(&self) -> u8 {
+        self.0.min_shift()
+    }
+    fn depth(&self) -> u8 {
+        self.0.depth()
+    }
+    fn header(&self) -> Option<&Header> {
+        self.0.header()
+    }
+    fn reference_sequences(&self) -> Box<dyn Iterator<Item = &dyn ReferenceSequence> + '_> {
+        self.0.reference_sequences()
+    }
+    fn unplaced_unmapped_record_count(&self) -> Option<u64> {
+        self.0.unplaced_unmapped_record_count()
+    }
+    fn query(&self, id: usize, interval: Interval) -> io::Result<Vec<Chunk>> {
+        self.0.query(id, interval)
+    }
+    fn last_first_record_start_position(&self) -> Option<bgzf::VirtualPosition> {
+        self.0.last_first_record_start_position()
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum BamType {
@@ -152,6 +192,12 @@ impl InsertSizeStats {
         *self = Self::default();
     }
 
+    fn accumulate(&mut self, other: Self) {
+        self.count += other.count;
+        self.sum += other.sum;
+        self.sum_sq += other.sum_sq;
+    }
+
     pub fn max_insert_size(&self) -> i32 {
         if self.count > 1000 {
             (self.mean() + 3.0 * self.sigma()).round() as i32
@@ -236,6 +282,13 @@ impl MateMap {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct PileupCounts {
+    bases: i64,
+    fr: InsertSizeStats,
+    rf: InsertSizeStats,
+}
+
 pub struct BamFile {
     pub path: PathBuf,
     pub bam_type: BamType,
@@ -251,13 +304,54 @@ pub struct BamFile {
     pub insert_unpaired: InsertSizeStats,
     pub stray_mates: MateMap,
     huge: i32,
+    open: Box<OpenBam>,
+    index: SharedIndex,
 }
 
 impl BamFile {
     pub fn new(path: PathBuf, bam_type: BamType, read_type: ReadType) -> io::Result<Self> {
-        let mut reader = Self::open_indexed(&path).map_err(|error| {
+        let index = Self::read_index(&path).map_err(|error| {
             io::Error::other(format!("{} must be indexed BAM: {error}", path.display()))
         })?;
+        let source_path = path.clone();
+        Self::from_source(path, index, bam_type, read_type, move || {
+            File::open(&source_path)
+        })
+    }
+
+    /// Use a BAM in memory with its parsed BAI or CSI index.
+    pub fn from_bytes<I>(
+        label: impl Into<PathBuf>,
+        data: Arc<[u8]>,
+        index: I,
+        bam_type: BamType,
+        read_type: ReadType,
+    ) -> io::Result<Self>
+    where
+        I: BinningIndex + Send + Sync + 'static,
+    {
+        Self::from_source(label, index, bam_type, read_type, move || {
+            Ok(Cursor::new(Arc::clone(&data)))
+        })
+    }
+
+    /// Open an independent reader, positioned at the start of the BAM, for each scan or query.
+    /// The index is reused across readers. The label is used for diagnostics.
+    pub fn from_source<R, I>(
+        label: impl Into<PathBuf>,
+        index: I,
+        bam_type: BamType,
+        read_type: ReadType,
+        open: impl Fn() -> io::Result<R> + Send + Sync + 'static,
+    ) -> io::Result<Self>
+    where
+        R: Read + Seek + 'static,
+        I: BinningIndex + Send + Sync + 'static,
+    {
+        let path = label.into();
+        let open = Box::new(move || open().map(|source| Box::new(source) as BamSource));
+        let index = SharedIndex(Arc::new(index));
+        let mut reader = Self::open_indexed(open()?, index.clone())?;
         let header = Arc::new(reader.read_header()?);
         Ok(Self {
             path,
@@ -274,25 +368,43 @@ impl BamFile {
             insert_unpaired: InsertSizeStats::default(),
             stray_mates: MateMap::default(),
             huge: 5 * bam_type.default_max_insert(),
+            open,
+            index,
         })
     }
 
-    fn open_indexed(path: &Path) -> io::Result<IndexedReader> {
-        let builder = bam::io::indexed_reader::Builder::default;
-        match builder().build_from_path(path) {
-            Err(error)
-                if error.kind() == io::ErrorKind::NotFound
-                    && path.with_extension("bai").is_file() =>
-            {
-                let index = bam::bai::fs::read(path.with_extension("bai"))?;
-                builder().set_index(index).build_from_path(path)
+    fn read_index(path: &Path) -> io::Result<Box<dyn BinningIndex + Send + Sync>> {
+        let sidecar = |suffix: &str| {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(suffix);
+            PathBuf::from(name)
+        };
+        match bam::bai::fs::read(sidecar(".bai")) {
+            Ok(index) => Ok(Box::new(index)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match csi::fs::read(sidecar(".csi")) {
+                    Ok(index) => Ok(Box::new(index)),
+                    Err(error)
+                        if error.kind() == io::ErrorKind::NotFound
+                            && path.with_extension("bai").is_file() =>
+                    {
+                        Ok(Box::new(bam::bai::fs::read(path.with_extension("bai"))?))
+                    }
+                    Err(error) => Err(error),
+                }
             }
-            other => other,
+            Err(error) => Err(error),
         }
     }
 
+    fn open_indexed(source: BamSource, index: SharedIndex) -> io::Result<IndexedReader> {
+        bam::io::indexed_reader::Builder::default()
+            .set_index(index)
+            .build_from_reader(source)
+    }
+
     pub fn reader(&self) -> io::Result<IndexedReader> {
-        let mut reader = Self::open_indexed(&self.path)?;
+        let mut reader = Self::open_indexed((self.open)()?, self.index.clone())?;
         reader.read_header()?;
         Ok(reader)
     }
@@ -398,6 +510,17 @@ impl BamFile {
         reference: &[u8],
         config: &Config,
     ) -> io::Result<i64> {
+        let (coverage, counts) = self.collect_pileup(pileup, reference, config)?;
+        self.merge_pileup_counts(counts);
+        Ok(coverage)
+    }
+
+    pub(crate) fn collect_pileup(
+        &self,
+        pileup: &mut PileUpRegion,
+        reference: &[u8],
+        config: &Config,
+    ) -> io::Result<(i64, PileupCounts)> {
         let range = Region::new(
             &pileup.region.name,
             (pileup.region.start - 10_000).max(1),
@@ -409,6 +532,7 @@ impl BamFile {
         let header = Arc::clone(&self.header);
         let mut reader = self.reader()?;
         let mut last_position = 0;
+        let mut counts = PileupCounts::default();
         const PRINT_INTERVAL: i32 = 100_000;
         Self::query(&mut reader, &header, &range, |raw| {
             if config.options.verbose {
@@ -424,12 +548,25 @@ impl BamFile {
             if Self::validate_read(raw.flags(), config) {
                 let read = self.read_alignment(raw, config)?;
                 let insert = pileup.add_read(&read, reference, kind, config);
-                self.add_insert(insert, read.reverse(), false);
+                if insert > 0 && insert < self.huge {
+                    let stats = if read.reverse() {
+                        &mut counts.rf
+                    } else {
+                        &mut counts.fr
+                    };
+                    stats.add(insert);
+                }
             }
             Ok(())
         })?;
-        self.base_count += pileup.base_count - before;
-        Ok(pileup.coverage() - coverage)
+        counts.bases = pileup.base_count - before;
+        Ok((pileup.coverage() - coverage, counts))
+    }
+
+    pub(crate) fn merge_pileup_counts(&mut self, counts: PileupCounts) {
+        self.base_count += counts.bases;
+        self.insert_fr.accumulate(counts.fr);
+        self.insert_rf.accumulate(counts.rf);
     }
 
     pub fn add_insert(&mut self, insert: i32, reverse: bool, unpaired: bool) {

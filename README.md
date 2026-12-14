@@ -24,12 +24,31 @@ resolve differently. [Shovill fixture results](https://github.com/henriksson-lab
 ## Build and run
 
 ```bash
-cargo build --release --locked
+cargo build --features cli --release --locked
 target/release/pilon --genome contigs.fa --frags reads.sorted.bam \
     --fix bases --minmq 60 --minqual 3 --mindepth 0.25 --changes
 ```
 
-This is Shovill's polishing mode. It writes the updated `pilon.fasta` and `pilon.changes`. The library entry point is `pilon::pilon::run`.
+This is Shovill's polishing mode. It writes the updated `pilon.fasta` and `pilon.changes`.
+
+## Use as a library
+
+The library builds without the `cli` feature. Use `BamFile::new` for a file with
+a BAI or CSI sidecar, `BamFile::from_bytes` for shared BAM bytes and a parsed
+index, or `BamFile::from_source` for a factory that opens independent seekable
+readers. The index is held once per input and reused across queries.
+
+`pilon::pilon::polish_in_memory` accepts a FASTA stream and returns the
+configured FASTA and changes as bytes. To reuse caller-owned output buffers or
+write directly to streams, build a `GenomeFile` with `from_fasta` or
+`from_contigs` and call `polish_into`. Use `pilon::pilon::run` for file-based
+output including VCF, tracks, and SAM debug dumps.
+
+On native targets, `GenomeFile::polish_into_with_workers` can prepare pileups
+for several regions at a time. Corrections consume the same running insert
+statistics in reference order, and FASTA and changes keep that order.
+Each worker can hold a full-region pileup in memory, and worker log lines
+can interleave. A single processing region offers no region-level concurrency.
 
 ## Source mapping
 
@@ -64,8 +83,8 @@ The CLI keeps Pilon's tandem-repeat safety enabled. Library callers can set `Con
 ## Verify against upstream
 
 ```bash
-cargo test --locked
-cargo build --locked
+cargo test --features cli --locked
+cargo build --features cli --locked
 python3 tests/upstream_conformance.py /path/to/pilon-1.24.jar target/debug/pilon
 ```
 
