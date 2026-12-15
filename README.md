@@ -14,13 +14,6 @@ Please report discrepancies with the upstream version, options, and a small
 reference and alignment.
 [Henriksson Lab’s Rust translation notes](https://github.com/henriksson-lab/rustification)
 
-## Verification snapshot
-
-Java Pilon and the Rust port produced byte-identical polished FASTA and
-change reports on Shovill’s 25× SKESA fixture. The three reported repairs
-matched. The compatibility notes below describe candidate ties that can
-resolve differently. [Shovill fixture results](https://github.com/henriksson-lab/shovill-rs#verification-snapshot)
-
 ## Build and run
 
 ```bash
@@ -85,15 +78,19 @@ Gap and circular patch candidates are deduplicated in discovery order. The stabl
 
 The CLI keeps Pilon's tandem-repeat safety enabled. Library callers can set `Config::tr_safe` to false to use the alternate graph traversal already present in the Scala source.
 
-## Verify against upstream
+## Verification
 
-```bash
-cargo test --features cli --locked
-cargo build --features cli --locked
-python3 tests/upstream_conformance.py /path/to/pilon-1.24.jar target/debug/pilon
-```
+[Tests and upstream comparisons](VERIFICATION.md)
 
-The conformance script uses Java and SAMtools to build and run the reference cases. It compares FASTA, change reports, VCF, BED and WIG tracks, and SAM reassembly read dumps as applicable. Circular closure is tested without VCF because Pilon 1.24 cannot anchor a structural-variant record for the fix at the first base.
+## Citing
+
+> Walker BJ et al. Pilon: An integrated tool for comprehensive microbial
+> variant detection and genome assembly improvement. *PLOS ONE* 9(11), e112963
+> (2014).
+> [doi.org/10.1371/journal.pone.0112963](https://doi.org/10.1371/journal.pone.0112963)
+
+When using the Rust port, also cite its repository and the release or Git
+commit you ran. [pilon-rs repository](https://github.com/henriksson-lab/pilon-rs)
 
 ## License
 
