@@ -21,6 +21,7 @@ here, because a better heuristic would make this another program.
 - With long reads but no `--frags`, nothing is corrected at runs of four or more equal bases (nor, for Nanopore, at the center of CCNGG), even if `--unpaired` holds short reads. The VCF still lists such calls.
 - Beside a gap that stays open, bases can be repeated if a flank has an error that could not be corrected, as in Pilon: usually 12 to 60, rarely more if there are several errors.
 - Gaps at most 100 bases apart are filled as one, as in Pilon. If that fails in part, the bases between them become Ns. Bases beside a gap can also become Ns if another gap nearby is much too short in the draft.
+- If a gap holds a copy of a repeat that also lies less than 2K bases beyond the gap, up to about 90 correct bases between the gap and the repeat can become Ns. Pilon keeps some of them, but often writes a flank twice there. This is rare.
 - A mapped read outweighs its unmapped mates in assembly, so one wrong base in it can keep a gap open.
 - Progress goes to standard output, also from the library. Write errors there, such as a closed pipe, are ignored.
 

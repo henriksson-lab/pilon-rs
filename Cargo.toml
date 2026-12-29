@@ -1,6 +1,6 @@
 [package]
 name = "pilon-rs"
-version = "1.24.0"
+version = "0.2.0"
 edition = "2021"
 # As noodles requires.
 rust-version = "1.88"

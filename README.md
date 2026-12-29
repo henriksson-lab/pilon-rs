@@ -4,6 +4,7 @@ A Rust translation of [Broad Institute Pilon v1.24](https://github.com/broadinst
 (`3d36fdc`) for polishing genome assemblies with aligned reads. It provides
 a Clap CLI and a Rust library, and uses noodles to read indexed BAM.
 
+* 2026-12-29 — 0.2.0. Hardened: fixed [bugs inherited from Pilon](UPSTREAM_BUGS.md), malformed input gives errors instead of panics, and the VCF needs less memory. Some library functions changed.
 * 2026-12-13 — Moved out of the Shovill workspace into a standalone Cargo package.
 
 ## This is an LLM-mediated faithful translation, not the original code
@@ -18,14 +19,6 @@ a Clap CLI and a Rust library, and uses noodles to read indexed BAM.
   * Behavior is not guaranteed to be the same as the original version. Be sure to specify the git commit hash of the Rust translation
   * If you like our translations, feel free to also cite [our preprint](https://doi.org/10.48550/arXiv.2608.13029)
 
-## About this translation
-
-This experimental, LLM-assisted port follows Pilon’s pileup, assembly repair,
-and reporting code. Shovill can use it for polishing without a JVM at runtime.
-Please report discrepancies with the upstream version, options, and a small
-reference and alignment.
-[Henriksson Lab’s Rust translation notes](https://github.com/henriksson-lab/rustification)
-
 ## Build and run
 
 ```bash
@@ -37,6 +30,39 @@ target/release/pilon --genome contigs.fa --frags reads.sorted.bam \
 This is Shovill's polishing mode. It writes the updated `pilon.fasta` and `pilon.changes`.
 
 ## Use as a library
+
+```bash
+cargo add pilon-rs --git https://github.com/henriksson-lab/pilon-rs
+```
+
+The crate is called `pilon` in code. This polishes a draft with paired reads that are
+aligned to it, in a sorted and indexed BAM:
+
+```rust,no_run
+use std::{fs, io, path::PathBuf};
+
+use pilon::{
+    bam_file::{BamFile, BamType, ReadType},
+    pilon::{polish_in_memory, Config, Options},
+};
+
+fn main() -> io::Result<()> {
+    let options = Options {
+        fix: vec!["bases".into()], // or "all", as on the command line
+        changes: true,
+        ..Options::default()
+    };
+    let config = Config::new(options, Vec::new())?;
+
+    let draft = fs::read("contigs.fa")?;
+    let reads = PathBuf::from("reads.sorted.bam");
+    let reads = BamFile::new(reads, BamType::Frags, ReadType::Short)?;
+
+    let polished = polish_in_memory(draft.as_slice(), vec![reads], &config)?;
+    fs::write("polished.fa", polished.fasta)?;
+    fs::write("polished.changes", polished.changes)
+}
+```
 
 The library builds without the `cli` feature. Use `BamFile::new` for a file with
 a BAI or CSI sidecar, `BamFile::from_bytes` for shared BAM bytes and a parsed
@@ -60,29 +86,24 @@ statistics in reference order, and FASTA and changes keep that order.
 Each worker can hold a full-region pileup in memory, and worker log lines
 can interleave. A single processing region offers no region-level concurrency.
 
-## Source mapping
+## Benchmark
 
-| Upstream source | Rust module |
-| --- | --- |
-| `Assembler.scala` | `assembler.rs` |
-| `BamFile.scala` | `bam_file.rs` |
-| `BaseSum.scala` | `base_sum.rs` |
-| `Bases.scala` | `bases.rs` |
-| `GapFiller.scala` | `gap_filler.rs` |
-| `GenomeFile.scala` | `genome_file.rs` |
-| `GenomeRegion.scala` | `genome_region.rs` |
-| `NormalDistribution.scala` | `normal_distribution.rs` |
-| `PileUp.scala` | `pile_up.rs` |
-| `PileUpRegion.scala` | `pile_up_region.rs` |
-| `Pilon.scala` | `pilon.rs` |
-| `Region.scala` | `region.rs` |
-| `Scaffold.scala` | `scaffold.rs` |
-| `Tracks.scala` | `tracks.rs` |
-| `Utils.scala` | `utils.rs` |
-| `Vcf.scala` | `vcf.rs` |
-| `Version.scala` | `version.rs` |
+Real *E. coli* K-12 MG1655 reads (ERR13670568, NovaSeq, about 135× coverage), against the
+unmodified Pilon 1.24 release. Medians of three runs on an Apple M5 Pro, 2026-12-29.
 
-`bam_input.rs` holds the checked BAM and index readers that htsjdk provides upstream. `alignment_batch.rs` holds typed alignments for library callers and has no upstream counterpart. `src/lib.rs` and `src/bin/pilon.rs` are Cargo entry points. The `--threads` option prints the v1.24 deprecation notice. The standard Rust tests require no JVM or external BAM tools.
+| Draft | `--fix` | Wall time: Pilon | pilon-rs | CPU time: Pilon | pilon-rs | Peak memory: Pilon | pilon-rs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SKESA assembly, 64 contigs | `bases` | 6.1 s | 3.2 s | 9.2 s | 3.2 s | 1.3 GB | 0.4 GB |
+| SKESA assembly, 64 contigs | `all` | 12.2 s | 5.5 s | 16.4 s | 5.5 s | 1.4 GB | 0.5 GB |
+| Finished genome with added errors | `bases` | 8.0 s | 3.8 s | 12.9 s | 3.8 s | 4.6 GB | 1.0 GB |
+| Finished genome with added errors | `all` | 18.5 s | 8.4 s | 23.8 s | 8.4 s | 5.0 GB | 1.1 GB |
+
+With `--fix bases`, both programs write identical sequences and changes. With `--fix all`, one
+base of the 4.55 Mb assembly differs. In the genome with 903 added errors, Pilon corrects 892
+and pilon-rs 897, because Pilon [applies five insertions twice](UPSTREAM_BUGS.md).
+
+Java ran with `-Xmx16G`. With less, Pilon needs somewhat less memory: 1.1 GB instead of 1.4 GB
+for the assembly with `-Xmx1G`. [How to repeat this](VERIFICATION.md#benchmark-on-real-reads)
 
 ## Compatibility
 

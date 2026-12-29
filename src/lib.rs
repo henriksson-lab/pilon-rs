@@ -35,3 +35,8 @@ pub mod tracks;
 pub mod utils;
 pub mod vcf;
 pub mod version;
+
+/// Compiles the example in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
