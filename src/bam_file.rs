@@ -5,13 +5,14 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Cursor, Read, Seek, Write},
-    path::{Path, PathBuf},
+    ops::ControlFlow,
+    path::PathBuf,
     sync::Arc,
 };
 
 use noodles::{
     bam, bgzf,
-    core::{region::Interval, Position, Region as QueryRegion},
+    core::{region::Interval, Position},
     csi::{
         self,
         binning_index::{
@@ -25,15 +26,19 @@ use noodles::{
 use sam::alignment::record::{cigar::Op, Flags};
 
 use crate::{
-    alignment_batch::AlignmentBatch, pile_up_region::PileUpRegion, pilon::Config, region::Region,
-    utils::pct,
+    alignment_batch::AlignmentBatch,
+    bam_input::{self, invalid},
+    pile_up_region::PileUpRegion,
+    pilon::Config,
+    region::Region,
+    utils::{in_file, java_fixed, pct},
 };
 
 pub trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
 
 type BamSource = Box<dyn ReadSeek>;
-type IndexedReader = bam::io::IndexedReader<bgzf::io::Reader<BamSource>>;
+type SourceReader = bam_input::BlockReader<BamSource>;
 type OpenBam = dyn Fn() -> io::Result<BamSource> + Send + Sync;
 
 #[derive(Clone)]
@@ -109,24 +114,42 @@ pub struct Alignment {
     pub cigar: Vec<Op>,
     pub bases: Vec<u8>,
     pub qualities: Vec<u8>,
-    pub raw: bam::Record,
+    /// The record as stored in the BAM, kept only when reads are dumped.
+    pub raw: Option<bam::Record>,
     pub(crate) dump_header: Option<Arc<sam::Header>>,
 }
 
+/// Bases of the reference and of the read that a CIGAR covers.
+pub(crate) fn cigar_lengths(cigar: &[Op]) -> (u64, u64) {
+    cigar.iter().fold((0, 0), |(reference, read), op| {
+        let covered = |consumes| if consumes { op.len() as u64 } else { 0 };
+        (
+            reference.saturating_add(covered(op.kind().consumes_reference())),
+            read.saturating_add(covered(op.kind().consumes_read())),
+        )
+    })
+}
+
 impl Alignment {
-    pub(crate) fn new(raw: bam::Record) -> io::Result<Self> {
-        let start = raw
-            .alignment_start()
-            .transpose()?
-            .map_or(0, |p| usize::from(p) as i32);
+    pub(crate) fn new(raw: &bam::Record) -> io::Result<Self> {
+        let beyond = |_| invalid("BAM record extends beyond the largest position");
+        let start = raw.alignment_start().transpose()?;
+        let start = i32::try_from(start.map_or(0, usize::from)).map_err(beyond)?;
         let cigar: Vec<_> = raw.cigar().iter().collect::<io::Result<_>>()?;
-        let reference_len: usize = cigar
-            .iter()
-            .filter(|op| op.kind().consumes_reference())
-            .map(|op| op.len())
-            .sum();
+        let (reference_len, read_len) = cigar_lengths(&cigar);
+        let bases: Vec<u8> = raw.sequence().iter().collect();
+        if !cigar.is_empty() && !bases.is_empty() && read_len != bases.len() as u64 {
+            return Err(invalid(
+                "BAM record has different CIGAR and sequence lengths",
+            ));
+        }
+        let end = if start == 0 {
+            0
+        } else {
+            i32::try_from(i64::from(start) + reference_len as i64 - 1).map_err(beyond)?
+        };
         let bam_qualities = raw.quality_scores();
-        let qualities = if bam_qualities.as_ref().iter().all(|&score| score == 255) {
+        let qualities = if matches!(bam_qualities.as_ref().first(), None | Some(255)) {
             Vec::new()
         } else {
             bam_qualities.iter().collect()
@@ -137,19 +160,15 @@ impl Alignment {
             reference: raw.reference_sequence_id().transpose()?,
             mate_reference: raw.mate_reference_sequence_id().transpose()?,
             start,
-            end: if start == 0 {
-                0
-            } else {
-                start + reference_len as i32 - 1
-            },
+            end,
             insert: raw.template_length(),
             mapq: raw
                 .mapping_quality()
                 .map_or(255, |q| i64::from(u8::from(q))),
-            bases: raw.sequence().iter().collect(),
+            bases,
             qualities,
             cigar,
-            raw,
+            raw: None,
             dump_header: None,
         })
     }
@@ -169,7 +188,7 @@ pub struct InsertSizeStats {
 impl InsertSizeStats {
     pub fn add(&mut self, size: i32) {
         self.sum += i64::from(size);
-        self.sum_sq += i64::from(size.wrapping_mul(size));
+        self.sum_sq += i64::from(size) * i64::from(size);
         self.count += 1;
     }
 
@@ -257,6 +276,27 @@ impl MateMap {
             .collect()
     }
 
+    /// Mates held here for reads whose mate is absent from the list.
+    fn missing_mates(&self, reads: &[Alignment]) -> Vec<Alignment> {
+        let (first, second): (Vec<_>, Vec<_>) =
+            reads.iter().partition(|read| read.flags.is_first_segment());
+        let [first, second] = [first, second].map(|reads| {
+            let names = reads.into_iter().map(|read| &read.name[..]);
+            names.collect::<BTreeSet<_>>()
+        });
+        let missing_first = second
+            .iter()
+            .rev()
+            .filter(|&name| !first.contains(name))
+            .filter_map(|&name| self.first.get(name));
+        let missing_second = first
+            .iter()
+            .rev()
+            .filter(|&name| !second.contains(name))
+            .filter_map(|&name| self.second.get(name));
+        missing_first.chain(missing_second).cloned().collect()
+    }
+
     pub fn add_strays(&mut self, strays: &Self) {
         for mate in self.find_strays(strays) {
             self.add_read(mate);
@@ -276,7 +316,7 @@ impl MateMap {
     }
 
     pub fn print_debug(&self) {
-        println!(
+        logln!(
             "mm: {}+{}={}",
             self.first.len(),
             self.second.len(),
@@ -297,7 +337,7 @@ enum AlignmentSource {
         open: Box<OpenBam>,
         index: SharedIndex,
     },
-    Pileup(AlignmentBatch),
+    Pileup(Box<AlignmentBatch>),
 }
 
 pub struct BamFile {
@@ -318,10 +358,17 @@ pub struct BamFile {
     source: AlignmentSource,
 }
 
+/// Whether any input holds PacBio or Nanopore reads.
+pub(crate) fn has_long_reads(bams: &[BamFile]) -> bool {
+    bams.iter().any(|bam| bam.read_type != ReadType::Short)
+}
+
 impl BamFile {
     pub fn new(path: PathBuf, bam_type: BamType, read_type: ReadType) -> io::Result<Self> {
-        let index = Self::read_index(&path).map_err(|error| {
-            io::Error::other(format!("{} must be indexed BAM: {error}", path.display()))
+        File::open(&path).map_err(in_file(&path))?;
+        let index = bam_input::read_index(&path).map_err(|error| {
+            let message = format!("{} must be indexed BAM: {error}", path.display());
+            io::Error::new(error.kind(), message)
         })?;
         let source_path = path.clone();
         Self::from_source(path, index, bam_type, read_type, move || {
@@ -361,8 +408,11 @@ impl BamFile {
         let path = label.into();
         let open = Box::new(move || open().map(|source| Box::new(source) as BamSource));
         let index = SharedIndex(Arc::new(index));
-        let mut reader = Self::open_indexed(open()?, index.clone())?;
-        let header = Arc::new(reader.read_header()?);
+        let header = bam_input::check_geometry(index.min_shift(), index.depth())
+            .and_then(|()| open())
+            .and_then(|source| bam_input::read_header(&mut bam_input::BlockReader::new(source)))
+            .map_err(in_file(&path))?;
+        let header = Arc::new(header);
         Ok(Self::with_source(
             path,
             bam_type,
@@ -387,7 +437,7 @@ impl BamFile {
             bam_type,
             read_type,
             header,
-            AlignmentSource::Pileup(batch),
+            AlignmentSource::Pileup(Box::new(batch)),
         )
     }
 
@@ -433,46 +483,31 @@ impl BamFile {
         }
     }
 
-    fn read_index(path: &Path) -> io::Result<Box<dyn BinningIndex + Send + Sync>> {
-        let sidecar = |suffix: &str| {
-            let mut name = path.as_os_str().to_os_string();
-            name.push(suffix);
-            PathBuf::from(name)
-        };
-        match bam::bai::fs::read(sidecar(".bai")) {
-            Ok(index) => Ok(Box::new(index)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                match csi::fs::read(sidecar(".csi")) {
-                    Ok(index) => Ok(Box::new(index)),
-                    Err(error)
-                        if error.kind() == io::ErrorKind::NotFound
-                            && path.with_extension("bai").is_file() =>
-                    {
-                        Ok(Box::new(bam::bai::fs::read(path.with_extension("bai"))?))
-                    }
-                    Err(error) => Err(error),
-                }
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    fn open_indexed(source: BamSource, index: SharedIndex) -> io::Result<IndexedReader> {
-        bam::io::indexed_reader::Builder::default()
-            .set_index(index)
-            .build_from_reader(source)
-    }
-
-    pub fn reader(&self) -> io::Result<IndexedReader> {
+    fn source(&self) -> io::Result<(SourceReader, &SharedIndex)> {
         let AlignmentSource::Bam { open, index } = &self.source else {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "expected a BAM alignment source",
             ));
         };
-        let mut reader = Self::open_indexed(open()?, index.clone())?;
-        reader.read_header()?;
-        Ok(reader)
+        Ok((bam_input::BlockReader::new(open()?), index))
+    }
+
+    /// Visit every record in file order.
+    pub(crate) fn visit_all(
+        &self,
+        visit: impl FnMut(&bam::Record) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.visit_records(visit).map_err(in_file(&self.path))
+    }
+
+    fn visit_records(
+        &self,
+        mut visit: impl FnMut(&bam::Record) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let (mut reader, _) = self.source()?;
+        bam_input::read_header(&mut reader)?;
+        bam_input::visit_records(reader, |raw| visit(raw).map(ControlFlow::Continue))
     }
 
     pub fn get_seqs(&self) -> Vec<(String, usize)> {
@@ -488,17 +523,14 @@ impl BamFile {
     }
 
     pub fn print_index_stats(&self, out: &mut impl Write) -> io::Result<()> {
-        let reader = self.reader()?;
-        for ((name, len), sequence) in self
-            .get_seqs()
-            .into_iter()
-            .zip(reader.index().reference_sequences())
+        let (_, index) = self.source()?;
+        for ((name, len), sequence) in self.get_seqs().into_iter().zip(index.reference_sequences())
         {
             write!(out, "{name} length=\t{len}")?;
             if let Some(meta) = sequence.metadata() {
                 write!(
                     out,
-                    "\tAligned={}\tUnaligned={}",
+                    "\tAligned= {}\tUnaligned= {}",
                     meta.mapped_record_count(),
                     meta.unmapped_record_count()
                 )?;
@@ -507,8 +539,8 @@ impl BamFile {
         }
         writeln!(
             out,
-            "NoCoordinateCount={}",
-            reader.index().unplaced_unmapped_record_count().unwrap_or(0)
+            "NoCoordinateCount= {}",
+            index.unplaced_unmapped_record_count().unwrap_or(0)
         )
     }
 
@@ -530,42 +562,96 @@ impl BamFile {
     }
 
     pub fn get_unaligned(&self, config: &Config) -> io::Result<Vec<Alignment>> {
-        let mut reader = self.reader()?;
-        let records = reader.query_unmapped()?;
-        records
-            .filter_map(|r| match r {
-                Ok(raw) if Self::validate_read(raw.flags(), config) => Some(Alignment::new(raw)),
-                Ok(_) => None,
-                Err(error) => Some(Err(error)),
-            })
-            .collect()
+        self.read_unaligned(config).map_err(in_file(&self.path))
     }
 
+    fn read_unaligned(&self, config: &Config) -> io::Result<Vec<Alignment>> {
+        let (mut reader, index) = self.source()?;
+        if let Some(position) = index.last_first_record_start_position() {
+            use bgzf::io::Seek as _;
+            reader.seek_to_virtual_position(position)?;
+        } else {
+            bam_input::read_header(&mut reader)?;
+        }
+        let mut reads = Vec::new();
+        bam_input::visit_records(reader, |raw| {
+            // Unmapped reads placed at their mate's position belong to local assembly.
+            if raw.reference_sequence_id().is_none() && Self::validate_read(raw.flags(), config) {
+                reads.push(Alignment::new(raw)?);
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(reads)
+    }
+
+    /// Visit the records that overlap a region. Reads start at or before its end.
     fn query(
-        reader: &mut IndexedReader,
-        header: &sam::Header,
+        &self,
         region: &Region,
-        mut process: impl FnMut(bam::Record) -> io::Result<()>,
+        visit: impl FnMut(&bam::Record) -> io::Result<()>,
     ) -> io::Result<()> {
-        if !header
+        self.visit_region(region, visit)
+            .map_err(in_file(&self.path))
+    }
+
+    fn visit_region(
+        &self,
+        region: &Region,
+        mut visit: impl FnMut(&bam::Record) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let (mut reader, index) = self.source()?;
+        let Some((id, _, sequence)) = self
+            .header
             .reference_sequences()
-            .contains_key(region.name.as_bytes())
-        {
+            .get_full(region.name.as_bytes())
+        else {
+            return Ok(());
+        };
+        let start = region.start.max(1) as usize;
+        if start > usize::from(sequence.length()) {
             return Ok(());
         }
-        let start = Position::try_from(region.start.max(1) as usize).map_err(io::Error::other)?;
-        let end = Position::try_from(region.stop.max(1) as usize).map_err(io::Error::other)?;
-        let query = QueryRegion::new(region.name.as_str(), start..=end);
-        for record in reader.query(header, &query)?.records() {
-            process(record?)?;
+        // An index can address fewer positions than a flanking region spans.
+        let addressable = (1usize << (index.min_shift() + 3 * index.depth())) - 1;
+        if start > addressable {
+            return Ok(());
         }
-        Ok(())
+        let stop = (region.stop.max(1) as usize)
+            .min(sequence.length().into())
+            .min(addressable)
+            .max(start);
+        let [first, last] = [start, stop].map(Position::try_from);
+        let interval = first.map_err(io::Error::other)?..=last.map_err(io::Error::other)?;
+        let chunks = index.query(id, interval.into())?;
+        bam_input::visit_records(csi::io::Query::new(&mut reader, chunks), |raw| {
+            if raw.reference_sequence_id().transpose()? != Some(id) {
+                return Ok(ControlFlow::Continue(()));
+            }
+            let Some(position) = raw.alignment_start().transpose()?.map(usize::from) else {
+                return Ok(ControlFlow::Continue(()));
+            };
+            if position > stop {
+                return Ok(ControlFlow::Continue(()));
+            }
+            let mut span = 0u64;
+            for op in raw.cigar().iter() {
+                let op = op?;
+                if op.kind().consumes_reference() {
+                    span += op.len() as u64;
+                }
+            }
+            if position as u64 + span.max(1) > start as u64 {
+                visit(raw)?;
+            }
+            Ok(ControlFlow::Continue(()))
+        })
     }
 
-    fn read_alignment(&self, raw: bam::Record, config: &Config) -> io::Result<Alignment> {
+    fn read_alignment(&self, raw: &bam::Record, config: &Config) -> io::Result<Alignment> {
         let mut read = Alignment::new(raw)?;
         if config.options.dumpreads {
             read.dump_header = Some(Arc::clone(&self.header));
+            read.raw = Some(raw.clone());
         }
         Ok(read)
     }
@@ -589,8 +675,8 @@ impl BamFile {
     ) -> io::Result<(i64, PileupCounts)> {
         let range = Region::new(
             &pileup.region.name,
-            (pileup.region.start - 10_000).max(1),
-            (pileup.region.stop + 10_000).min(reference.len() as i32),
+            pileup.region.start.saturating_sub(10_000).max(1),
+            (pileup.region.stop.saturating_add(10_000)).min(reference.len() as i32),
         );
         let before = pileup.base_count;
         let coverage = pileup.coverage();
@@ -601,7 +687,7 @@ impl BamFile {
         let mut progress = |position| {
             if config.options.verbose && position > last_position + PRINT_INTERVAL {
                 last_position = PRINT_INTERVAL * (position / PRINT_INTERVAL);
-                print!("...{last_position}");
+                log!("...{last_position}");
             }
         };
         let mut record_insert = |insert, reverse| {
@@ -630,8 +716,7 @@ impl BamFile {
                 }
             }
         } else {
-            let mut reader = self.reader()?;
-            Self::query(&mut reader, &self.header, &range, |raw| {
+            self.query(&range, |raw| {
                 if config.options.verbose {
                     progress(
                         raw.alignment_start()
@@ -729,10 +814,19 @@ impl BamFile {
     }
 
     pub fn scan(&mut self, names: &BTreeSet<String>, config: &Config) -> io::Result<()> {
-        let mut reader = self.reader()?;
-        let dictionary = self.get_seqs();
-        for raw in reader.records() {
-            let raw = raw?;
+        let scanned = self.scan_records(names, config);
+        scanned.map_err(in_file(&self.path))
+    }
+
+    fn scan_records(&mut self, names: &BTreeSet<String>, config: &Config) -> io::Result<()> {
+        let selected: Vec<_> = self
+            .get_seqs()
+            .iter()
+            .map(|(name, _)| names.contains(name))
+            .collect();
+        let (mut reader, _) = self.source()?;
+        bam_input::read_header(&mut reader)?;
+        bam_input::visit_records(reader, |raw| {
             let flags = raw.flags();
             if !Self::validate_read(flags, config) {
                 self.filtered += 1;
@@ -758,18 +852,21 @@ impl BamFile {
                         raw.reference_sequence_id().transpose()?,
                         raw.mate_reference_sequence_id().transpose()?,
                     ];
-                    if references
-                        .into_iter()
-                        .flatten()
-                        .any(|id| names.contains(&dictionary[id].0))
-                    {
+                    let mut wanted = false;
+                    for id in references.into_iter().flatten() {
+                        wanted |= selected
+                            .get(id)
+                            .ok_or_else(|| invalid(format!("invalid BAM reference ID {id}")))?;
+                    }
+                    if wanted {
                         self.stray_mates.add_read(self.read_alignment(raw, config)?);
                     }
                 }
             }
-        }
+            Ok(ControlFlow::Continue(()))
+        })?;
         let total = self.mapped + self.unmapped + self.filtered;
-        print!(
+        log!(
             "{}: {total} reads, {} filtered, {} mapped, {} proper",
             self.path.display(),
             self.filtered,
@@ -777,7 +874,7 @@ impl BamFile {
             self.proper
         );
         if config.strays() {
-            print!(", {} stray", self.stray_mates.n_strays());
+            log!(", {} stray", self.stray_mates.n_strays());
         }
         for (label, percent, stats) in [
             ("FR", self.pct_fr(), &self.insert_fr),
@@ -785,26 +882,25 @@ impl BamFile {
             ("Unpaired", self.pct_unpaired(), &self.insert_unpaired),
         ] {
             if percent >= 10 {
-                print!(
-                    ", {label} {percent}% {:.0}+/-{:.0}",
-                    stats.mean(),
-                    stats.sigma()
+                log!(
+                    ", {label} {percent}% {}+/-{}",
+                    java_fixed(stats.mean(), 0),
+                    java_fixed(stats.sigma(), 0)
                 );
             }
         }
-        print!(", max {}", self.max_insert_size());
+        log!(", max {}", self.max_insert_size());
         if self.bam_type == BamType::Auto {
             self.bam_type = self.auto_bam();
-            print!(" {}", self.bam_type.name());
+            log!(" {}", self.bam_type.name());
         }
-        println!();
+        logln!();
         Ok(())
     }
 
     pub fn reads_in_region(&self, region: &Region, config: &Config) -> io::Result<Vec<Alignment>> {
         let mut reads = Vec::new();
-        let mut reader = self.reader()?;
-        Self::query(&mut reader, &self.header, region, |raw| {
+        self.query(region, |raw| {
             if Self::validate_read(raw.flags(), config) {
                 reads.push(self.read_alignment(raw, config)?);
             }
@@ -817,8 +913,8 @@ impl BamFile {
         let flank = self.max_insert_size();
         Region::new(
             &region.name,
-            (region.start - flank).max(1),
-            region.stop + flank,
+            region.start.saturating_sub(flank).max(1),
+            region.stop.saturating_add(flank),
         )
     }
 
@@ -830,16 +926,14 @@ impl BamFile {
         let flanks = self.flank_region(region);
         let mut reads = self.reads_in_region(&flanks, config)?;
         if config.options.debug {
-            println!("readsInRegion flanks: {flanks} {} reads", reads.len());
+            logln!("readsInRegion flanks: {flanks} {} reads", reads.len());
         }
         if config.strays() && self.bam_type != BamType::Unpaired {
-            let map = MateMap::new(reads.iter().cloned());
+            let strays = self.stray_mates.missing_mates(&reads);
             if config.options.debug {
+                let map = MateMap::new(reads.iter().cloned());
                 map.print_debug();
-            }
-            let strays = map.find_strays(&self.stray_mates);
-            if config.options.debug {
-                println!("findStrays: {}", strays.len());
+                logln!("findStrays: {}", strays.len());
                 map.print_debug();
             }
             reads.extend(strays);
@@ -887,7 +981,7 @@ impl BamFile {
         // Upstream prepends accepted mates to the output list.
         mates.reverse();
         if config.options.debug {
-            println!("# Filtered jumps {}/{}", mates.len(), map.n_strays());
+            logln!("# Filtered jumps {}/{}", mates.len(), map.n_strays());
         }
         Ok(mates)
     }

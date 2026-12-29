@@ -43,9 +43,10 @@ impl BaseSum {
     }
 
     pub fn to_string_pct(&self) -> String {
-        self.sums
-            .map(|x| crate::utils::pct(x, self.sum()).to_string())
-            .join(",")
+        // Quality sums can be negative.
+        let sum = self.sum();
+        let percent = |x: i64| (100 * x + sum / 2).checked_div(sum).unwrap_or(0);
+        self.sums.map(|x| percent(x).to_string()).join(",")
     }
 }
 

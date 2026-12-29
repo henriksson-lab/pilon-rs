@@ -3,8 +3,10 @@ use std::{
     io::{self, Cursor},
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
 };
 
 #[cfg(feature = "cli")]
@@ -24,10 +26,8 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> io::Result<Self> {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let nonce = COUNT.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("pilon-test-{}-{nonce}", std::process::id()));
         fs::create_dir(&path)?;
         Ok(Self(path))
@@ -142,7 +142,7 @@ fn memory_and_parallel_pileups_match_file_output() -> io::Result<()> {
     use noodles::sam::alignment::Record as _;
     use pilon::alignment_batch::{AlignmentBatch, PileupRead};
 
-    let mut bam_reader = bam::io::reader::Builder::default().build_from_path(&bam_path)?;
+    let mut bam_reader = bam::io::reader::Builder.build_from_path(&bam_path)?;
     let header = bam_reader.read_header()?;
     let mut typed = AlignmentBatch::new(header.clone());
     for record in bam_reader.records() {

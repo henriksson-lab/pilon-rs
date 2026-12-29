@@ -1,0 +1,1083 @@
+diff --git a/src/main/scala/org/broadinstitute/pilon/BamFile.scala b/src/main/scala/org/broadinstitute/pilon/BamFile.scala
+index edb50e5..beff274 100644
+--- a/src/main/scala/org/broadinstitute/pilon/BamFile.scala
++++ b/src/main/scala/org/broadinstitute/pilon/BamFile.scala
+@@ -160,7 +160,7 @@ class BamFile(val bamFile: File, var bamType: String, val subType: String = "non
+ 
+     def add(size: Int) = {
+       sum += size
+-      sumSq += size * size
++      sumSq += size.toLong * size
+       count += 1
+     }
+ 
+diff --git a/src/main/scala/org/broadinstitute/pilon/Bases.scala b/src/main/scala/org/broadinstitute/pilon/Bases.scala
+index 5d434f4..242bfe0 100644
+--- a/src/main/scala/org/broadinstitute/pilon/Bases.scala
++++ b/src/main/scala/org/broadinstitute/pilon/Bases.scala
+@@ -49,6 +49,14 @@ object Bases {
+     case 'C' => 'G'
+     case 'G' => 'C'
+     case 'T' => 'A'
++    case 'R' => 'Y'
++    case 'Y' => 'R'
++    case 'K' => 'M'
++    case 'M' => 'K'
++    case 'B' => 'V'
++    case 'V' => 'B'
++    case 'D' => 'H'
++    case 'H' => 'D'
+     case _ => c
+   }
+   
+diff --git a/src/main/scala/org/broadinstitute/pilon/GapFiller.scala b/src/main/scala/org/broadinstitute/pilon/GapFiller.scala
+index e205341..5b0c218 100644
+--- a/src/main/scala/org/broadinstitute/pilon/GapFiller.scala
++++ b/src/main/scala/org/broadinstitute/pilon/GapFiller.scala
+@@ -46,7 +46,7 @@ class GapFiller(val region: GenomeRegion) {
+     assembleAcrossBreak(break, false)
+   }
+ 
+-  def assembleAcrossBreak(break: Region, isGap: Boolean) = {
++  def assembleAcrossBreak(break: Region, isGap: Boolean): (Int, String, String) = {
+     // TODO: ugh, this is ugly and really wants to be re-written.
+     //val reads = if (break.size < 100 && isGap) recruitLocalReads(break) else recruitReads(break)
+     //val longReads = recruitLongReads(break)
+@@ -68,19 +68,75 @@ class GapFiller(val region: GenomeRegion) {
+     if (solutionOK && isGap) {
+       // Sanity check gap margin; must be within gapMargin bases of original gap size
+       val closedLength = solution._3.length
+-      val closedDiff = (closedLength - break.size).abs
++      val closedDiff = (closedLength - solution._2.length).abs
+       if (closedDiff > Pilon.gapMargin) solutionOK = false
+       else if (Pilon.debug) println("Gap closed but bad size: " + break + " " + closedLength)
+     }
+     if (solutionOK) solution
+     else if (isGap || (Pilon.fixBreaks && loop.length == 0)) {
+       // build partial solution using consensus from each side, opening gap if necessary
+-      val fromRight = consensusFromRight(pathsFromRight)
+-      val fromLeft = consensusFromLeft(pathsFromLeft)
++      val anchorLeft = region.subString(start, break.start - start)
++      val anchorRight = region.subString(break.stop + 1, stop - break.stop - 1)
++      val consensusRight = consensusFromRight(pathsFromRight)
++      val consensusLeft = consensusFromLeft(pathsFromLeft)
++      // Paths can diverge inside an anchor. Keep the anchor then.
++      var fromRight = if (consensusRight.length < anchorRight.length) anchorRight else consensusRight
++      var fromLeft = if (consensusLeft.length < anchorLeft.length) anchorLeft else consensusLeft
+       if (Pilon.debug) {
+         println("consensusL[%d]: %s".format(fromLeft.length, fromLeft))
+         println("consensusR[%d]: %s".format(fromRight.length, fromRight))
+       }
++      // Do not write a flank twice if a path runs on into the other anchor.
++      val intoRight = crossing(fromLeft, anchorRight, fromRight, anchorLeft.length)
++      val intoLeft = crossing(fromRight.reverse, anchorLeft.reverse, fromLeft.reverse, anchorRight.length) map {
++        case (end, own) => (fromRight.length - end, fromLeft.length - own)
++      }
++      (intoRight, intoLeft) match {
++        case (Some((end, rightEdge)), Some((first, leftEdge))) =>
++          if (loop.isEmpty && leftEdge <= end && first <= rightEdge &&
++              fromLeft.substring(leftEdge, end) == fromRight.substring(first, rightEdge)) {
++            // Both cross and agree on what lies in between.
++            val agreed = trimPatch(start, fromLeft.substring(0, end) + fromRight.substring(rightEdge), stop)
++            if (!isGap || (agreed._3.length - agreed._2.length).abs <= Pilon.gapMargin) return agreed
++          }
++          return noSolution
++        case (Some((end, own)), None) =>
++          fromLeft = fromLeft.substring(0, end)
++          fromRight = fromRight.substring(own)
++        case (None, Some((first, own))) =>
++          fromLeft = fromLeft.substring(0, own)
++          fromRight = fromRight.substring(first)
++        case _ =>
++          val wholeLeft = fromLeft
++          val wholeRight = fromRight
++          // Compare with more than the anchors, which an overlap can fill.
++          // It can also reach past the end of this part of the contig.
++          val wider = 2 * Assembler.K + 1 + breakRadius
++          def base(locus: Int) = if (region.inRegion(locus)) region.bases(region.index(locus)).toChar.toUpper else region.refBase(locus)
++          val before = ((break.start - wider) max 1 until break.start).map(base).mkString
++          val after = (break.stop + 1 to ((break.stop + wider) min region.contigBases.length)).map(base).mkString
++          fromLeft = cutRepeated(fromLeft, anchorLeft, after)
++          fromRight = cutRepeated(fromRight.reverse, anchorRight.reverse, before.reverse).reverse
++          // A path can also stop within the first k-mer of the other anchor.
++          if (fromLeft == wholeLeft && (fromRight endsWith anchorRight))
++            fromLeft = fromLeft.substring(0, fromLeft.length - endOverlap(fromLeft, anchorRight, sameStart(fromLeft, anchorLeft)))
++          if (fromRight == wholeRight && (wholeLeft startsWith anchorLeft))
++            fromRight = fromRight.substring(endOverlap(fromRight.reverse, anchorLeft.reverse, sameStart(fromRight.reverse, anchorRight.reverse)))
++      }
++      // The paths can also meet, but overlap too little to close the gap.
++      // Indels called in a kept anchor are corrected later. An anchor that was cut
++      // short above is not whole, so it must be compared as it is.
++      val newLeft = fromLeft.length - sameStart(fromLeft, anchorLeft)
++      val newRight = fromRight.length - sameStart(fromRight.reverse, anchorRight.reverse)
++      val end = if (fromLeft == anchorLeft) corrected(start, anchorLeft) else fromLeft
++      val begin = if (fromRight == anchorRight) corrected(break.stop + 1, anchorRight) else fromRight
++      val shared = meeting(end, begin)
++      if (shared <= newLeft) fromLeft = fromLeft.substring(0, fromLeft.length - shared)
++      else if (shared <= newRight) fromRight = fromRight.substring(shared)
++      else {
++        fromLeft = anchorLeft
++        fromRight = anchorRight
++      }
+       val newStart = start + fromLeft.length
+       val newStop = stop - fromRight.length
+       // To be worthy, one side or the other must have extended a non-trivial amount,
+@@ -159,7 +215,7 @@ class GapFiller(val region: GenomeRegion) {
+   }
+ 
+   def breakJoins(start: Int, forwardPaths: List[String], reversePaths: List[String], stop: Int) = {
+-    var solutionSet = Set[(Int, String, String)]()
++    var solutionSet: Set[(Int, String, String)] = scala.collection.immutable.ListSet.empty
+     for (f <- forwardPaths;
+          r <- reversePaths) {
+       val s = joinBreak(start, f, r, stop)
+@@ -234,7 +290,9 @@ class GapFiller(val region: GenomeRegion) {
+       val rightOffset = (overlap - ll) max 0
+       val len = (ll - leftOffset) min (rl - rightOffset)
+       //println(overlap + " " + leftOffset + " " + rightOffset + " " + len)
+-      if (substrMatch(left, leftOffset, right, rightOffset, len)) {
++      // Ns do not show that the sequences belong together.
++      if (substrMatch(left, leftOffset, right, rightOffset, len) &&
++          left.substring(leftOffset, leftOffset + len).count(_ != 'N') >= (minOverlap min len)) {
+         if (Pilon.debug)
+           println("overlap: " + leftOffset + "/" + left.length + " " +
+             rightOffset + "/" + right.length + " " + len)
+@@ -244,17 +302,79 @@ class GapFiller(val region: GenomeRegion) {
+     ""
+   }
+ 
++  // Where a path runs into the opposite anchor, and the same place in the path
++  // from that side.
++  def crossing(path: String, anchor: String, opposite: String, ownAnchor: Int): Option[(Int, Int)] = {
++    val K = Assembler.K
++    // The draft can have errors at the gap, so any k-mer near it will do. Further
++    // out, a path that skipped the gap between two copies of a repeat would match.
++    for (i <- 0 to (2 * K min (anchor.length - K))) {
++      val kmer = anchor.substring(i, i + K)
++      val end = path.indexOf(kmer, ownAnchor)
++      // In a repeat, the right copy is about as far from the end as in the anchor.
++      val rest = anchor.length - i
++      val places = (0 to opposite.length - K) filter { place => opposite.startsWith(kmer, place) }
++      if (ownAnchor <= path.length && end >= 0 && places.nonEmpty)
++        return Some((end, places.minBy { place => (opposite.length - place - rest).abs }))
++    }
++    None
++  }
++
++  // How many bases at the start of two sequences are the same.
++  def sameStart(a: String, b: String) = (a zip b).takeWhile { case (x, y) => x == y }.length
++
++  // Bases of the draft with the indels that were called in them corrected.
++  def corrected(start: Int, draft: String): String = {
++    var bases = draft
++    var limit = start + draft.length
++    // They are listed from the last to the first.
++    for ((at, from, to) <- region.smallFixList) {
++      if (from.length != to.length && at >= start && at + from.length <= limit) {
++        bases = bases.substring(0, at - start) + to + bases.substring(at - start + from.length)
++        limit = at
++      }
++    }
++    bases
++  }
++
++  // How many bases both end the left path and begin the right one.
++  // Fewer than 12 often match by chance.
++  def meeting(left: String, right: String): Int = {
++    val most = left.length min right.length
++    (most to 12 by -1) find { n => left endsWith right.substring(0, n) } getOrElse 0
++  }
++
++  // Cut a path where it first repeats the opposite flank. That happens past the
++  // gap if the ends of the contigs overlap or have many errors.
++  def cutRepeated(path: String, ownAnchor: String, flank: String): String = {
++    val known = flank.sliding(Assembler.K).toSet
++    // Bases past its own anchor that tell a longer overlap from a chance match.
++    // Corrections can also shift the end of that anchor a little.
++    val margin = 10
++    val from = (ownAnchor.length + margin - Assembler.K) max 0
++    val place = (from to path.length - Assembler.K) find { i => known contains path.substring(i, i + Assembler.K) }
++    if (place.isEmpty) path
++    else if (place.get < ownAnchor.length + margin) ownAnchor
++    else path.substring(0, place.get)
++  }
++
++  // How many bases, fewer than K, at the end of a path begin the opposite anchor.
++  def endOverlap(path: String, anchor: String, ownAnchor: Int): Int = {
++    val most = ((path.length - ownAnchor) max 0) min anchor.length min (Assembler.K - 1)
++    (most to 1 by -1) find { n => path endsWith anchor.substring(0, n) } getOrElse 0
++  }
++
+   def trimPatch(startArg: Int, patchArg: String, stopArg: Int) = {
+     var start = startArg
+     var stop = stopArg
+     var patch = patchArg
+     while (start < stop && patch.length > 0 &&
+-      (region.baseAt(start) == patch(0) || region.originalBaseAt(start) == patch(0))) {
++      region.baseAt(start) == patch(0)) {
+     	start += 1
+     	patch = patch.substring(1)
+     }
+     while (start < stop && patch.length > 0 &&
+-      (region.baseAt(stop-1) == patch(patch.length-1) || region.originalBaseAt(stop-1) == patch(patch.length-1))) {
++      region.baseAt(stop-1) == patch(patch.length-1)) {
+     	stop -= 1
+     	patch = patch.substring(0, patch.length-1)
+     }
+@@ -281,6 +401,7 @@ class GapFiller(val region: GenomeRegion) {
+   }
+ 
+   def closeCircle(estimatedLength: Int): List[(Int, String, String)] = {
++    if (region.start != 1 || region.stop != region.contig.length) return Nil
+     // We expect our estimate lengths to be pretty accurate...allow this much slop:
+     val estimatedLengthSlop = 50
+ 
+@@ -288,7 +409,7 @@ class GapFiller(val region: GenomeRegion) {
+     val trimToLength = if (estimatedLength > 0) estimatedLength else region.size / 2
+     val trimFlanks = ((region.size - trimToLength) / 2) max 0
+     val rightEnd = trimFlanks
+-    val rightFlank = new Region(region.name, rightEnd, rightEnd + breakRadius)
++    val rightFlank = new Region(region.name, rightEnd max 1, rightEnd + breakRadius)
+     val leftEnd = region.size - trimFlanks
+     val leftFlank = new Region(region.name, leftEnd - breakRadius, leftEnd)
+ 
+@@ -325,7 +446,7 @@ class GapFiller(val region: GenomeRegion) {
+     if (Pilon.verbose && loop.nonEmpty)
+       println(" loop: " + loop.length + " " + loop)
+ 
+-    var patches = Set[String]()
++    var patches: Set[String] = scala.collection.immutable.ListSet.empty
+     for (f <- forward; r <- reverse) {
+       val patch = properOverlap(f, r, GapFiller.k)
+       // We should be very close in our closure estimation from alignments. Don't allow
+@@ -344,10 +465,13 @@ class GapFiller(val region: GenomeRegion) {
+       val patch = patches.head
+       if (Pilon.verbose) println("  " + patch)
+       val rightSolution = (1, region.subString(1, rightEnd + breakRadius), "")
+-      val leftSolution = trimPatch(leftEnd - breakRadius, patch, region.stop)
++      val leftSolution = trimPatch(leftEnd - breakRadius, patch, region.stop + 1)
+       if (Pilon.debug) println("  left: " + leftSolution)
+       if (Pilon.debug) println("  right: " + rightSolution)
+-      List(rightSolution, leftSolution)
++      // overlapping fixes would lose one of the two
++      if (leftSolution._1 <= rightEnd + breakRadius) Nil
++      else if (leftSolution._2 == "" && leftSolution._3 == "") List(rightSolution)
++      else List(rightSolution, leftSolution)
+     } else {
+       tandemRepeat = loop
+       Nil
+diff --git a/src/main/scala/org/broadinstitute/pilon/GenomeFile.scala b/src/main/scala/org/broadinstitute/pilon/GenomeFile.scala
+index c13cffe..ceef112 100644
+--- a/src/main/scala/org/broadinstitute/pilon/GenomeFile.scala
++++ b/src/main/scala/org/broadinstitute/pilon/GenomeFile.scala
+@@ -109,7 +109,7 @@ class GenomeFile(val referenceFile: File, val targets : String = "") {
+         if (Pilon.verbose) println(s"$r might be a circle!")
+         r.closeCircle(circles.getOrElse(r.contig.getName, 0))
+       }
+-      if (Pilon.vcf || Pilon.fixSnps || Pilon.fixIndels || Pilon.fixGaps || Pilon.fixLocal) {
++      if (Pilon.vcf || Pilon.fixSnps || Pilon.fixIndels || Pilon.fixGaps || Pilon.fixLocal || Pilon.fixCircles) {
+         r.identifyAndFixIssues
+         // If we don't need pileups for VCF later, free up the memory now!
+         if (!Pilon.vcf) r.finalizePileUps
+@@ -124,12 +124,12 @@ class GenomeFile(val referenceFile: File, val targets : String = "") {
+                           new PrintWriter(new BufferedWriter(new FileWriter(changesFile)))
+                         else null
+     val fastaFile = Pilon.outputFile(".fasta")
+-    val fastaWriter = if (Pilon.fixSnps || Pilon.fixIndels || Pilon.fixGaps || Pilon.fixLocal || Pilon.fixNovel)
++    val fastaWriter = if (Pilon.fixSnps || Pilon.fixIndels || Pilon.fixGaps || Pilon.fixLocal || Pilon.fixCircles || Pilon.fixNovel)
+ 	                      new PrintWriter(new BufferedWriter(new FileWriter(fastaFile)))
+                       else null
+ 
+     val vcf: Vcf = if (Pilon.vcf)
+-	                   new Vcf(Pilon.outputFile(".vcf"), regions.map({r => (r._1, r._2.map({_.size}).sum)}))
++	                   new Vcf(Pilon.outputFile(".vcf"), regions.map({r => (r._1, contigMap(r._1).length)}).distinct)
+                    else null
+ 
+     regions foreach { reg =>
+@@ -178,7 +178,7 @@ class GenomeFile(val referenceFile: File, val targets : String = "") {
+   def coverageSummary(bamFiles: List[BamFile]) = {
+     val bamTypes = bamFiles.groupBy(_.bamType)
+     var totalBaseCount: Long = 0
+-    for ((t,files) <- bamTypes) {
++    for ((t,files) <- bamTypes.toSeq.sortBy(_._1)) {
+       val typeBaseCount = files.map(_.baseCount).sum
+       println("Mean " + t + " coverage: " + roundDiv(typeBaseCount, genomeSize))
+       totalBaseCount += typeBaseCount
+diff --git a/src/main/scala/org/broadinstitute/pilon/GenomeRegion.scala b/src/main/scala/org/broadinstitute/pilon/GenomeRegion.scala
+index 9e51cb3..261b1dd 100644
+--- a/src/main/scala/org/broadinstitute/pilon/GenomeRegion.scala
++++ b/src/main/scala/org/broadinstitute/pilon/GenomeRegion.scala
+@@ -32,8 +32,8 @@ object GenomeRegion {
+ class GenomeRegion(val contig: ReferenceSequence, start: Int, stop: Int)
+   extends Region(contig.getName, start, stop) {
+   require(stop <= contig.length, "GenomeRegion stop point must be within contig")
+-  val contigBases = contig.getBases
+-  val originalBases = refBases
++  val contigBases = contig.getBases map { _.toChar.toUpper.toByte }
++  val originalBases = contig.getBases.slice(start - 1, stop)
+   var bases = originalBases
+ 
+   var pileUpRegion: PileUpRegion = null
+@@ -59,7 +59,7 @@ class GenomeRegion(val contig: ReferenceSequence, start: Int, stop: Int)
+   val physCoverage = new Array[Int](size)
+   val fragCoverage = new Array[Int](size)
+   val weightedQual = new Array[Byte](size)
+-  val weightedMq = new Array[Byte](size)
++  val weightedMq = new Array[Short](size)
+ 
+   var logString = ""
+ 
+@@ -169,7 +169,7 @@ class GenomeRegion(val contig: ReferenceSequence, start: Int, stop: Int)
+       } else
+         gcbuf(i) = 0
+     for (locus <- 0 until contig.length) {
+-      val center = if (locus >= halfWindow) locus - halfWindow else locus
++      val center = 1 + (if (locus >= halfWindow) locus - halfWindow else locus)
+       val bufIndex = locus % window
+       val gcBase: Byte = {
+         val base = contigBases(locus).toChar
+@@ -182,8 +182,8 @@ class GenomeRegion(val contig: ReferenceSequence, start: Int, stop: Int)
+ 
+       if (inRegion(center))
+         gc(index(center)) = count.toByte
+-      if (inRegion(locus) && locus >= contig.length - halfWindow)
+-        gc(index(locus)) = count.toByte
++      if (inRegion(locus + 1) && locus >= contig.length - halfWindow)
++        gc(index(locus + 1)) = count.toByte
+     }
+   }
+   
+@@ -194,14 +194,16 @@ class GenomeRegion(val contig: ReferenceSequence, start: Int, stop: Int)
+     var accum = 0
+     for (i <- 0 until inputSize) {
+       accum += input(i)
+-      if (i > window) {
++      if (i >= window) {
+         accum -= input(i-window)
++      }
++      if (i + 1 >= window) {
+         val smoothed = (accum + half) / window
+         result(i-half) = smoothed
+       }
+     }
+-    if (inputSize > window) {
+-      for (i <- 0 until window - half) result(i) = result(window-half)
++    if (inputSize >= window) {
++      for (i <- 0 until window - 1 - half) result(i) = result(window-1-half)
+       for (i <- inputSize - half until inputSize) result(i) = result(inputSize-half-1)
+     } else {
+       for (i <- 0 until inputSize) result(i) = accum / inputSize
+@@ -249,8 +251,8 @@ class GenomeRegion(val contig: ReferenceSequence, start: Int, stop: Int)
+       physCoverage(i) = pu.physCov
+       insertSize(i) = pu.insertSize
+       weightedQual(i) = pu.weightedQual.toByte
+-      weightedMq(i) = pu.weightedMq.toByte
+-      clips(i) = pu.clips.toShort
++      weightedMq(i) = pu.weightedMq.toShort
++      clips(i) = pu.clips
+ 
+       if (n >= minDepth && r != 'N' && !deleted(i) && bc.called) {
+         if (homo && b == r && bc.highConfidence && !bc.indel)
+@@ -303,6 +305,113 @@ class GenomeRegion(val contig: ReferenceSequence, start: Int, stop: Int)
+   var snpFixList: FixList = List()
+   var smallFixList: FixList = List()
+   var bigFixList: FixList = List()
++  // the fixes that close a circle, the deletion at the start first
++  var circleFixes: FixList = List()
++  // indexes of called indels that a larger fix already contains
++  val superseded = collection.mutable.Set.empty[Int]
++  // called indels when they are not being fixed
++  var unfixedIndels: FixList = List()
++  // set when motifs are excluded: whether that includes the nanopore motif
++  var excludedMotifs: Option[Boolean] = None
++
++  // Drop fixes that would undo or repeat part of a larger one.
++  def resolveFixes() = {
++    def last(fix: GenomeRegion.Fix) = fix._1 + (fix._2.length max 1) - 1
++    // Closing a circle takes both of its fixes, so nothing may displace one.
++    bigFixList = fixFixList(bigFixList filter { fix =>
++      (circleFixes contains fix) ||
++        !(circleFixes exists { part => part._1 <= last(fix) && fix._1 <= last(part) })
++    })
++    // The number of bases that two reassemblies both add (true) or both remove
++    // (false), the first at its end and the second at its start.
++    def sharedChange(prior: GenomeRegion.Fix, next: GenomeRegion.Fix, middle: String): Option[(Int, Boolean)] = {
++      var best: Option[(Int, Int, Boolean)] = None
++      for ((before, after, otherBefore, otherAfter, added) <- List(
++             (prior._3, next._3, prior._2, next._2, true), (prior._2, next._2, prior._3, next._3, false));
++           n <- 1 to (before.length min after.length)
++           // Having the bases before or after the middle is the same.
++           if before.substring(before.length - n) + middle == middle + after.substring(0, n)
++           if added || !(after.substring(0, n) contains 'N')) {
++        // Several lengths can fit. Past the right one, both fixes go on like
++        // the bases that they replace. If those are Ns, the longest is right.
++        def same(a: String, b: String) = (a zip b).takeWhile { case (x, y) => x == y }.length
++        val score = same(before.reverse.substring(n), otherBefore.reverse) + same(after.substring(n), otherAfter)
++        if (best.isEmpty || score > best.get._1 || (score == best.get._1 && added == best.get._3)) best = Some((score, n, added))
++      }
++      best map { case (_, n, added) => (n, added) }
++    }
++    // Join neighboring reassemblies that both correct the same place, one at its
++    // end and the other at its start.
++    var joined: FixList = Nil
++    for (next <- bigFixList) {
++      val prior = joined.headOption filter { p =>
++        !(circleFixes contains p) && !(circleFixes contains next) && next._1 - p._1 < 10000 }
++      val merged = prior flatMap { p =>
++        val (at, from, to) = p
++        val end = at + from.length
++        val length = (next._1 - end) max 0
++        val middle = GenomeRegion.baseString(bases.slice(index(end), index(end) + length))
++        sharedChange(p, next, middle) map { case (n, added) =>
++          (at, from + GenomeRegion.baseString(originalBases.slice(index(end), index(end) + length)) + next._2,
++            to + middle + (if (added) next._3.substring(n) else next._2.substring(0, n) + next._3))
++        }
++      }
++      joined = if (merged.isEmpty) next :: joined else merged.get :: joined.tail
++    }
++    bigFixList = joined.reverse
++    def replaced(fix: GenomeRegion.Fix) =
++      bigFixList exists { big => fix._1 >= big._1 && fix._1 < big._1 + big._2.length }
++    snpFixList = snpFixList filterNot replaced
++    // The range of loci, from the first to one past the last, where an indel
++    // can equally be placed, given the bases after substitutions.
++    def placements(fix: GenomeRegion.Fix) = {
++      val (at, from, to) = fix
++      var left = 0
++      var right = 0
++      if ((from == "") != (to == "")) {
++        val event = if (from == "") to else from
++        val before = index(at) - 1
++        val after = index(at) + from.length
++        while (left <= before && bases(before - left).toChar.toUpper == event(event.length - 1 - left % event.length)) left += 1
++        while (after + right < size && bases(after + right).toChar.toUpper == event(right % event.length)) right += 1
++      }
++      (at - left, at + from.length + right)
++    }
++    // Reassembly already corrected an indel if its own change starts or ends
++    // where the indel can equally be placed.
++    def isCorrected(fix: GenomeRegion.Fix) = {
++      val (start, end) = placements(fix)
++      bigFixList exists { big =>
++        val (first, last) = placements(big)
++        circleFixes.headOption != Some(big) && start <= last && end >= first
++      }
++    }
++    for (fix <- unfixedIndels if isCorrected(fix)) superseded += index(fix._1)
++    var moved: FixList = Nil
++    smallFixList = smallFixList filter { fix =>
++      val (at, from, to) = fix
++      if (from.length == to.length) !replaced(fix)
++      else {
++        val (start, end) = placements(fix)
++        val corrected = isCorrected(fix)
++        // The start of a circle is cut at a fixed place instead.
++        val cut = if (circleFixes.isEmpty) 0 else circleFixes.head._2.length
++        if (!corrected && start > cut) true
++        else {
++          superseded += index(at)
++          val place = end - from.length
++          if (!corrected && place > cut) {
++            // It is not in the part that is cut off if placed further right.
++            def shift(event: String) =
++              if (event == "") "" else { val n = (place - at) % event.length; event.substring(n) + event.substring(0, n) }
++            moved ::= (place, shift(from), shift(to))
++          }
++          false
++        }
++      }
++    }
++    bigFixList ++= moved.reverse
++  }
+ 
+   def identifyAndFixIssues = {
+     if (Pilon.verbose) {
+@@ -323,7 +432,11 @@ class GenomeRegion(val contig: ReferenceSequence, start: Int, stop: Int)
+       val rBase = refBase(loc)
+       val bc = pu.baseCall
+       val cBase = bc.base
+-      if (!excluded(i)) {
++      // A deletion that began before this region is judged by its first base.
++      val isExcluded =
++        if (excludedMotifs.nonEmpty && bc.deletionBefore > 0) hasMotif(loc - bc.deletionBefore, excludedMotifs.get)
++        else excluded(i)
++      if (!isExcluded) {
+         kind match {
+           case SNP =>
+             if (fixSnps) snpFixList ::= (loc, rBase.toString, cBase.toString)
+@@ -341,12 +454,19 @@ class GenomeRegion(val contig: ReferenceSequence, start: Int, stop: Int)
+             }
+           case INS =>
+             val insert = bc.insertion
+-            if (fixIndels) smallFixList ::= (loc, "", insert)
++            // The base after it can be wrong as well.
++            val substitution = fixSnps && bc.homo && cBase != rBase && bc.score > 0
++            if (fixIndels) smallFixList ::= (if (substitution) (loc, rBase.toString, insert + cBase) else (loc, "", insert))
++            else {
++              if (substitution) snpFixList ::= (loc, rBase.toString, cBase.toString)
++              unfixedIndels ::= (loc, "", insert)
++            }
+             ins += 1
+             insBases += insert.length
+           case DEL =>
+             val deletion = bc.deletion
+             if (fixIndels) smallFixList ::= (loc, deletion, "")
++            else unfixedIndels ::= (loc, deletion, "")
+             dels += 1
+             delBases += deletion.length
+         }
+@@ -356,7 +476,7 @@ class GenomeRegion(val contig: ReferenceSequence, start: Int, stop: Int)
+ 
+     // Report some stats
+     val nConfirmed = confirmed count {x => x}
+-    val nonN = originalBases count {x => x != 'N'}
++    val nonN = originalBases count {x => x.toChar.toUpper != 'N'}
+     logln("Confirmed " + nConfirmed + " of " + nonN + " bases (" +
+       (nConfirmed * 100.0 / nonN).formatted("%.2f") + "%)")
+     if (Pilon.fixSnps) log("Corrected ") else log("Found ")
+@@ -410,23 +530,25 @@ class GenomeRegion(val contig: ReferenceSequence, start: Int, stop: Int)
+     }
+ 
+     // Apply the bigger fixes
++    resolveFixes()
+     fixIssues(smallFixList ++ bigFixList)
+   }
+ 
+   def homoRun(loc: Int): Int = {
+-    val baseAtLoc = baseAt(loc)
+-    for (i <- loc to stop) {
+-      if (baseAt(i) != baseAtLoc) return i - loc
++    // counted up to 4, over the whole contig
++    val last = contig.length min (loc + 3)
++    for (i <- loc to last) {
++      if (contigBases(i - 1) != contigBases(loc - 1)) return i - loc
+     }
+-    return 1 + stop - loc
++    return 1 + last - loc
+   }
+ 
+   def nanoporeExclude(loc: Int) = {
+-    inRegion(loc-2) && inRegion(loc+2) &&
+-      baseAt(loc - 2) == 'C' &&
+-      baseAt(loc - 1) == 'C' &&
+-      baseAt(loc + 1) == 'G' &&
+-      baseAt(loc + 2) == 'G'
++    loc > 2 && loc + 2 <= contig.length &&
++      contigBases(loc - 3) == 'C' &&
++      contigBases(loc - 2) == 'C' &&
++      contigBases(loc) == 'G' &&
++      contigBases(loc + 1) == 'G'
+   }
+ 
+   def excludeMotifs() = {
+@@ -435,16 +557,19 @@ class GenomeRegion(val contig: ReferenceSequence, start: Int, stop: Int)
+     val lr = pb || nano
+ 
+     for (i <- 0 until size)
+-      excluded(i) = homoRun(locus(i)) >= 4 || (nano && nanoporeExclude(locus(i)))
++      excluded(i) = hasMotif(locus(i), nano)
++    excludedMotifs = Some(nano)
+   }
+ 
++  def hasMotif(loc: Int, nano: Boolean) = homoRun(loc) >= 4 || (nano && nanoporeExclude(loc))
++
+   def longReadChangeFilter(loc: Int): Boolean = {
+-    if (homoRun(index(loc)) >= 4) false
+-    else if (Pilon.nanopore && nanoporeExclude(index(loc))) false
++    if (homoRun(loc) >= 4) false
++    else if (Pilon.nanopore && nanoporeExclude(loc)) false
+     else true
+   }
+ 
+-  val reassemblyFixes = Map.empty[Region, String]
++  val reassemblyFixes = collection.mutable.LinkedHashMap.empty[Region, String]
+ 
+   def closeCircle(estimatedLength: Int) = {
+     logln("# Attempting to close circle")
+@@ -458,6 +583,7 @@ class GenomeRegion(val contig: ReferenceSequence, start: Int, stop: Int)
+       logln()
+     } else {
+       log(" ClosedCircle")
++      circleFixes = solutions
+       bigFixList ++= solutions
+       var delta = 0
+       for ((loc, was, is) <- solutions) {
+@@ -566,7 +692,12 @@ class GenomeRegion(val contig: ReferenceSequence, start: Int, stop: Int)
+         case fix1 :: fix2 :: tail => {
+           val region1 = new Region(name, fix1._1, fix1._1 + ((fix1._2.length - 1) max 0))
+           val region2 = new Region(name, fix2._1, fix2._1 + ((fix2._2.length - 1) max 0))
+-          if (region1.overlaps(region2)) {
++          def insertsBefore(a: GenomeRegion.Fix, b: GenomeRegion.Fix) =
++            a._1 == b._1 && a._2 == "" && b._2.length == 1 && b._3.length == 1
++          if (insertsBefore(fix2, fix1)) {
++            outList ::= fix2
++            fixes = fix1 :: tail
++          } else if (!insertsBefore(fix1, fix2) && region1.overlaps(region2)) {
+             // If we have overlapping changes, keep the one with the most impact
+             val fix1len = fix1._2.length + fix1._3.length
+             val fix2len = fix2._2.length + fix2._3.length
+@@ -629,7 +760,7 @@ class GenomeRegion(val contig: ReferenceSequence, start: Int, stop: Int)
+         vcf.writeDup(this, dupes.head)
+         dupes = dupes.tail
+       }
+-      if (fixes.length > 0 && fixes.head._1 == loc) {
++      while (fixes.nonEmpty && fixes.head._1 == loc) {
+         val fix = fixes.head
+         // We write a special record if this was a big fix (local reassembly)
+         if ((bigFixList contains fix) && !(smallFixList contains fix)) {
+@@ -638,8 +769,11 @@ class GenomeRegion(val contig: ReferenceSequence, start: Int, stop: Int)
+         }
+         fixes = fixes.tail
+       }
+-      vcf.writeRecord(this, i, deleted(i))
++      // Indels at an N are not applied.
++      vcf.writeRecord(this, i, deleted(i) || superseded(i), originalBases(i).toChar.toUpper != 'N')
+     }
++    // closing a circle can add bases after the last one
++    fixes foreach { vcf.writeFixRecord(this, _) }
+   }
+ 
+   def writeChanges(changes: PrintWriter, newName: String = name, offset: Int = 0)  = {
+@@ -658,9 +792,9 @@ class GenomeRegion(val contig: ReferenceSequence, start: Int, stop: Int)
+ 
+   def maxBreak(r: Region) = {
+     var maxDeltaLoc = r.start
+-    var maxDelta = deltaFraction(maxDeltaLoc)
++    var maxDelta = deltaFraction(index(maxDeltaLoc))
+     for (i <- maxDeltaLoc + 1 to r.stop) {
+-      val delta = deltaFraction(i)
++      val delta = deltaFraction(index(i))
+       if (delta > maxDelta) {
+         maxDelta = delta
+         maxDeltaLoc = i
+@@ -776,12 +910,12 @@ class GenomeRegion(val contig: ReferenceSequence, start: Int, stop: Int)
+   }
+ 
+   def refSubString(locus: Int, n: Int) = {
+-    require(inRegion(locus) && inRegion(locus + n - 1))
++    require(n == 0 || (inRegion(locus) && inRegion(locus + n - 1)))
+     GenomeRegion.baseString(contigBases.slice(locus - 1, locus + n - 1))
+   }
+ 
+   def refBase(locus: Int) = {
+-    require(inRegion(locus), "can't fetch base outside region")
++    require(locus >= 1 && locus <= contig.length, "can't fetch base outside contig")
+     //bases(index(locus)).toChar.toUpper
+     contigBases(locus - 1).toChar.toUpper
+   }
+diff --git a/src/main/scala/org/broadinstitute/pilon/NormalDistribution.scala b/src/main/scala/org/broadinstitute/pilon/NormalDistribution.scala
+index f38b337..4e4838f 100644
+--- a/src/main/scala/org/broadinstitute/pilon/NormalDistribution.scala
++++ b/src/main/scala/org/broadinstitute/pilon/NormalDistribution.scala
+@@ -31,9 +31,9 @@ class NormalDistribution(values: Array[Double], nMoments: Int) {
+     val sorted = values.clone.sorted
+     val n = sorted.size
+     if (n % 2 == 0)
+-      (values(n/2) + values(n/2 - 1)) / 2.0
++      (sorted(n/2) + sorted(n/2 - 1)) / 2.0
+     else
+-      values(n/2)
++      sorted(n/2)
+   } 
+   
+   val moments = new Array[Double](nMoments)
+diff --git a/src/main/scala/org/broadinstitute/pilon/PileUp.scala b/src/main/scala/org/broadinstitute/pilon/PileUp.scala
+index 9723827..d8b76b9 100644
+--- a/src/main/scala/org/broadinstitute/pilon/PileUp.scala
++++ b/src/main/scala/org/broadinstitute/pilon/PileUp.scala
+@@ -37,6 +37,12 @@ class PileUp {
+   var insertions = 0
+   var insQual = 0
+   var clips = 0
++  // bases, and their mapping qualities, from long reads whose insertions or
++  // deletions here are ignored: they say nothing about an indel
++  var silentIns = 0
++  var silentInsMq = 0
++  var silentDel = 0
++  var silentDelMq = 0
+   var insertionList = List[Array[Byte]]()
+   var deletionList = List[Array[Byte]]()
+ 
+@@ -95,6 +101,14 @@ class PileUp {
+     }
+   }
+   
++  // count, or with a sign of -1 discount, a base that cannot show an indel
++  def addSilent(base: Char, mq: Int, sign: Int, ins: Boolean, del: Boolean) = {
++    if (baseIndex(base) >= 0) {
++      if (ins) { silentIns += sign; silentInsMq += sign * (mq + 1) }
++      if (del) { silentDel += sign; silentDelMq += sign * (mq + 1) }
++    }
++  }
++
+   def addInsertion(insertion: Array[Byte], qual: Int, mq: Int) = {
+ 	  val mq1 = mq + 1
+     insQual += mq1
+@@ -104,6 +118,7 @@ class PileUp {
+     insertions += 1
+   }
+   
++  // Lower-case letters stand for bases outside the region.
+   def addDeletion(deletion: Array[Byte], qual: Int, mq: Int) = {
+ 	  val mq1 = mq + 1
+     mqSum += mq1
+@@ -119,8 +134,8 @@ class PileUp {
+   //def delPct = pct(deletions, count.toInt + deletions)
+   //def insPct = pct(insQual, mqSum)
+   //def delPct = pct(delQual, mqSum)
+-  def insPct = pct(insQual, mqSum) max pct(insertions, count.toInt)
+-  def delPct = pct(delQual, mqSum) max pct(deletions, count.toInt + deletions)
++  def insPct = pct(insQual, mqSum - silentInsMq) max pct(insertions, count.toInt - silentIns)
++  def delPct = pct(delQual, mqSum - silentDelMq) max pct(deletions, count.toInt + deletions - silentDel)
+ 
+   def qualPct = {
+     val (base, max, sum) = qualSum.maxBase
+@@ -132,7 +147,7 @@ class PileUp {
+   class BaseCall {
+     val n = count
+     val (baseIndex, altBaseIndex) = {
+-      val order = if (qSum > 0) qualSum.order else baseCount.order
++      val order = if (qualSum.sum > 0) qualSum.order else baseCount.order
+         (order(0), order(1))
+     }
+     val base = if (n > 0) indexBase(baseIndex) else 'N'
+@@ -155,11 +170,13 @@ class PileUp {
+       else {
+         val (del, homoDel) = deletionCall
+         if (del != "")
+-          ("", del, true, homoDel)
++          ("", del filterNot { _.isLower }, true, homoDel)
+         else
+           ("", "", false, true)
+       }
+     }
++    // number of bases of the same deletion before this region
++    val deletionBefore = if (deletion == "") 0 else (deletionCall._1 takeWhile { _.isLower }).length
+     def isInsertion = insertion != ""
+     def isDeletion = deletion != ""
+     def called = (base != 'N') || indel
+@@ -219,7 +236,7 @@ class PileUp {
+       val winner = map.toSeq.sortBy({ _._2 }).last
+       if (winner._2 < 2 || winner._2 <= indelList.length / 2) return ("", true)
+       val winStr = winner._1
+-      if (winStr contains 'N') return ("", true)
++      if (winStr.toUpperCase contains 'N') return ("", true)
+       if (Pilon.oldIndel) {
+         // old method only calls homozygous indels
+         if (pct >= 33 && pct >= 50 - winStr.length)
+@@ -248,7 +265,7 @@ class PileUp {
+ 
+     override def toString = {
+       if (isInsertion) "bc=i" + insertCall + ",cq=" + insQual / insertions
+-      else if (isDeletion) "bc=d" + deletionCall + ",cq=" + delQual / deletions
++      else if (isDeletion) "bc=d" + ((deletion, homoIndel)) + ",cq=" + delQual / deletions
+       else 
+     	  "bc=" + base + (if (!homo) "/" + altBase else "") +",cq=" + q
+     }
+diff --git a/src/main/scala/org/broadinstitute/pilon/PileUpRegion.scala b/src/main/scala/org/broadinstitute/pilon/PileUpRegion.scala
+index e34a3cc..f9c5f12 100644
+--- a/src/main/scala/org/broadinstitute/pilon/PileUpRegion.scala
++++ b/src/main/scala/org/broadinstitute/pilon/PileUpRegion.scala
+@@ -51,6 +51,9 @@ class PileUpRegion(name: String, start: Int, stop: Int)
+     pair: Boolean) = {
+     if (inRegion(locus)) {
+       if (pair) {
++        // bases below the quality threshold were never added
++        if (qual >= Pilon.minQual) pileups(index(locus)).remove(base, qual, mq)
++        baseCount -= 1
+       } else {
+         if (!pair) pileups(index(locus)).badPair -= 1
+       }
+@@ -99,7 +102,11 @@ class PileUpRegion(name: String, start: Int, stop: Int)
+         pileups(i).insertSize /= pileups(i).physCov
+   }
+ 
+-  def addRead(r: SAMRecord, refBases: Array[Byte], longRead: Int = 0) = {
++  def addRead(r: SAMRecord, refBases: Array[Byte], longRead: Int = 0): Int = {
++    if (r.getReadUnmappedFlag) {
++      readCount += 1
++      return 0
++    }
+     val length = r.getReadLength
+     val bases = r.getReadBases
+     val mq = r.getMappingQuality
+@@ -126,13 +133,26 @@ class PileUpRegion(name: String, start: Int, stop: Int)
+     }
+ 
+     def nanoporeExclude(i0: Int) = {
+-      inRegion(locus(i0-2)) && inRegion(locus(i0+2)) &&
++      i0 >= 2 && i0 + 2 < refBases.length &&
+         refBases(i0 - 2) == 'C' &&
+         refBases(i0 - 1) == 'C' &&
+         refBases(i0 + 1) == 'G' &&
+         refBases(i0 + 2) == 'G'
+     }
+ 
++    // quality as added to the pileup at a given locus
++    def pileupQual(loc: Int, offset: Int): Int =
++      if (longRead == BamFile.nanoporeLongRead && nanoporeExclude(loc - 1)) 0 else quals(offset)
++
++    // Long reads are not used for indels at homopolymers, nor Nanopore reads for
++    // deletions at the motif.
++    def addSilent(loc: Int, base: Char, qual: Int, mq: Int, sign: Int) =
++      if (longRead > 0 && valid && qual >= Pilon.minQual && inRegion(loc)) {
++        val run = homoRun(loc - 1) >= 4
++        pileups(index(loc)).addSilent(base, mq, sign, run,
++          run || (longRead == BamFile.nanoporeLongRead && nanoporeExclude(loc - 1)))
++      }
++
+     val cigarElements = cigar.getCigarElements.asScala
+ 
+     // First count up number of clipped bases, so we can use to weight alignment
+@@ -141,6 +161,9 @@ class PileUpRegion(name: String, start: Int, stop: Int)
+     val adjMq = Utils.roundDiv(mq * (length - clippedBases), length)
+     val indelMq = if (longRead > 0) (adjMq min 8) else adjMq
+ 
++    // length of the aligned run directly before the current element
++    var matchRun = 0
++
+     // parse read alignment and add to pileups
+     for (ele <- cigarElements) {
+       val len = ele.getLength
+@@ -152,57 +175,66 @@ class PileUpRegion(name: String, start: Int, stop: Int)
+           val istr = baseString(insertion)
+           var iloc = locus
+           var rloc = readOffset
+-          if (valid && trusted(readOffset) && inRegion(iloc)) {
++          if (valid && trusted(readOffset)) {
+             while (iloc > 1 && refBases(iloc - 2) == insertion(len - 1)) {
+               iloc -= 1
+               insertion = insertion.slice(len - 1, len) ++ insertion.slice(0, len - 1)
+             }
+-            if (!(longRead > 0 && homoRun(iloc) >= 4))
++            if (inRegion(iloc) && !(longRead > 0 && homoRun(iloc - 1) >= 4))
+               pileups(index(iloc)).addInsertion(insertion, quals(readOffset), indelMq)
+           }
+         case CigarOperator.D =>
+           var dloc = locus
+           var rloc = readOffset
+-          if (valid && trusted(readOffset) && inRegion(dloc) && inRegion(dloc+len-1)) {
++          val matchStart = readOffset - matchRun
++          if (valid && trusted(readOffset)) {
+             while (dloc > 1 && rloc > 0 && refBases(dloc - 2) == refBases(dloc + len - 2)) {
+               dloc -= 1
+               rloc -= 1
+               val base = bases(rloc).toChar
+-              val qual = quals(rloc)
+               // as we slide the deletion, remove old base from pileup and
+               // add to end
+-              if (trusted(rloc) && inRegion(dloc)) {
+-                remove(dloc, base, qual, adjMq, valid)
+-                if (inRegion(dloc + len))
+-                  add(dloc + len, base, qual, adjMq, valid)
++              if (rloc >= matchStart && trusted(rloc)) {
++                remove(dloc, base, pileupQual(dloc, rloc), adjMq, valid)
++                addSilent(dloc, base, pileupQual(dloc, rloc), adjMq, -1)
++                add(dloc + len, base, pileupQual(dloc + len, rloc), adjMq, valid)
++                addSilent(dloc + len, base, pileupQual(dloc + len, rloc), adjMq, 1)
+               }
+             }
+-            if (!(longRead > 0 && ((homoRun(index(dloc)) >= 4)
+-              || (longRead == BamFile.nanoporeLongRead && nanoporeExclude(index(dloc))))))
+-              pileups(index(dloc)).addDeletion(refBases.slice(dloc - 1, dloc + len - 1), quals(readOffset), indelMq)
++            // each region deletes the part that lies inside it
++            val first = dloc max start
++            val last = (dloc + len - 1) min stop
++            if (first <= last && !(longRead > 0 && ((homoRun(dloc - 1) >= 4)
++              || (longRead == BamFile.nanoporeLongRead && nanoporeExclude(dloc - 1)))))
++              pileups(index(first)).addDeletion(
++                // all parts carry the whole length, so that they are called alike
++                ((dloc until dloc + len) map { at =>
++                  val base = refBases(at - 1)
++                  if (at >= first && at <= last) base else (if (base == 'N') 'n' else 'x').toByte
++                }).toArray, quals(readOffset), indelMq)
+           }
+         case CigarOperator.M | CigarOperator.EQ | CigarOperator.X =>
+           for (i <- 0 until len) {
+             val rOff = readOffset + i
+-            if (trusted(rOff)) {
++            if (trusted(rOff) && inRegion(locus + i)) {
+               val locusPlus = locus + i
+               val base = bases(rOff).toChar
+-              val qual = if (longRead == BamFile.nanoporeLongRead && nanoporeExclude(index(locusPlus))) 0 else quals(rOff)
++              val qual = pileupQual(locusPlus, rOff)
+               add(locusPlus, base, qual, adjMq, valid)
++              addSilent(locusPlus, base, qual, adjMq, 1)
+             }
+           }
+         case CigarOperator.S =>
+           val clipStart = if (readOffset == 0) locus - len else locus
+           val clipEnd = clipStart + len - 1
+           if (inRegion(clipStart)) pileups(index(clipStart)).clips += 1
+-          if (inRegion(clipEnd)) pileups(index(clipEnd)).clips += 1
++          if (clipEnd != clipStart && inRegion(clipEnd)) pileups(index(clipEnd)).clips += 1
+           for (i <- 0 until len) {
+             val rOff = readOffset + i
+             val locusPlus = clipStart + i
+-            val base = bases(rOff).toChar
+-            val qual = quals(rOff)
++            // only the position matters here, and the read may have no sequence
+             if (inRegion(locusPlus))
+-              add(locusPlus, base, qual, adjMq, false)
++              add(locusPlus, 'N', 0, adjMq, false)
+           }
+         case CigarOperator.H =>
+           // Hard clipped bases are not present in read, nothing to do here
+@@ -211,6 +243,7 @@ class PileUpRegion(name: String, start: Int, stop: Int)
+         case _ =>
+           println("unknown cigar op=" + op + " in " + r.getCigarString)
+       }
++      matchRun = if (op == CigarOperator.M || op == CigarOperator.EQ || op == CigarOperator.X) matchRun + len else 0
+       if (op.consumesReadBases()) readOffset += len
+       if (op.consumesReferenceBases()) refOffset += len
+     }
+diff --git a/src/main/scala/org/broadinstitute/pilon/Pilon.scala b/src/main/scala/org/broadinstitute/pilon/Pilon.scala
+index aec4b25..5a1ddb2 100644
+--- a/src/main/scala/org/broadinstitute/pilon/Pilon.scala
++++ b/src/main/scala/org/broadinstitute/pilon/Pilon.scala
+@@ -54,7 +54,7 @@ object Pilon {
+   var diploid = false
+   var duplicates = false
+   var dumpReads = false
+-  var fixList = fixChoices
++  var fixList: Set[String] = scala.collection.immutable.ListSet.from(fixChoices)
+   var flank = 10
+   var gapMargin = 100000
+   var iupac = false
+@@ -79,6 +79,7 @@ object Pilon {
+   var commandArgs = Array[String]()
+ 
+   def main(args: Array[String]) = {
++    java.util.Locale.setDefault(java.util.Locale.US)
+     commandArgs = args
+     println(Version.version)
+     optionParse(args.toList)
+@@ -266,10 +267,10 @@ object Pilon {
+   def parseFixList(fix: String) = {
+     // types of fixing we know about
+     val fixes = fix.split(",")
+-    if (fix(0) != '+' && fix(0) != '-') fixList = Set.empty
++    if (fix(0) != '+' && fix(0) != '-') fixList = scala.collection.immutable.ListSet.empty
+     for (f <- fixes) {
+       if (f == "all" || f == "default") fixList ++= fixChoices
+-      else if (f == "none") fixList = Set.empty
++      else if (f == "none") fixList = scala.collection.immutable.ListSet.empty
+       else {
+         val plusMinus = if (f(0) == '-') f(0) else '+'
+         val fsym = if (f(0) == plusMinus) f.substring(1) else f
+diff --git a/src/main/scala/org/broadinstitute/pilon/Scaffold.scala b/src/main/scala/org/broadinstitute/pilon/Scaffold.scala
+index 3c6f720..fc4a746 100644
+--- a/src/main/scala/org/broadinstitute/pilon/Scaffold.scala
++++ b/src/main/scala/org/broadinstitute/pilon/Scaffold.scala
+@@ -362,7 +362,8 @@ object Scaffold {
+ 
+   def findCircles(endAlignments: List[EndAlignment]) = {
+     val byRead = new HashMap[String, List[EndAlignment]]
+-    for (ca <- endAlignments) {
++    // Reads without a name cannot be linked to each other.
++    for (ca <- endAlignments if ca.readName != "*") {
+       val readName = ca.readName
+       if (!(byRead contains readName))
+         byRead(readName) = Nil
+diff --git a/src/main/scala/org/broadinstitute/pilon/Vcf.scala b/src/main/scala/org/broadinstitute/pilon/Vcf.scala
+index 08c64a5..3ed3ab2 100644
+--- a/src/main/scala/org/broadinstitute/pilon/Vcf.scala
++++ b/src/main/scala/org/broadinstitute/pilon/Vcf.scala
+@@ -71,34 +71,48 @@ class Vcf(val file: File, val contigsWithSizes: List[(String, Int)] = Nil) {
+ 
+   def close = writer.close
+ 
++  // Position, REF and ALT of an event, anchored on the base before it, or on
++  // the base after it at the start of a contig
++  def anchored(region: GenomeRegion, loc: Int, from: String, to: String) = {
++    if (loc > 1) {
++      val anchor = region.refBase(loc - 1).toString
++      (loc - 1, anchor + from, anchor + to)
++    } else {
++      val anchor = if (from.length < region.contig.length) region.refBase(from.length + 1).toString else ""
++      val alt = to + anchor
++      (loc, from + anchor, if (alt == "") "<DEL>" else alt)
++    }
++  }
++
+   def writeRecord(region: GenomeRegion, index: Int,
+                   embedded: Boolean = false, indelOkArg: Boolean = true): Unit = {
+-    val indelOk = indelOkArg && index > 0
++    val indelOk = indelOkArg
+     val locus = region.locus(index)
+     val pileUp = region.pileUpRegion(index)
+     val bc = pileUp.baseCall
+     val bcString = bc.callString(indelOk)
+-    val baseDP = bc.baseSum.toInt //pileUp.baseCount.sums(bc.baseIndex)
+-    val altBaseDP = bc.altBaseSum.toInt //pileUp.baseCount.sums(bc.altBaseIndex)
++    val baseDP = bc.baseSum //pileUp.baseCount.sums(bc.baseIndex)
++    val altBaseDP = bc.altBaseSum //pileUp.baseCount.sums(bc.altBaseIndex)
+     val depth = pileUp.depth.toInt
+     var loc = locus
+     val (rBase, cBase, callType, refDP, altDP) = {
+       if (indelOk && !embedded && bc.isDeletion) {
+-        loc -= 1
+-        val rBase = region.refBase(loc)
++        val (pos, ref, alt) = anchored(region, locus, bcString, "")
++        loc = pos
+         val callType = if (bc.homoIndel) "1/1" else "0/1"
+         val p = pileUp.delPct
+         //(rBase + bcString, rBase.toString, "1/1", depth - pileUp.deletions, pileUp.deletions)
+         //(rBase + bcString, rBase.toString, callType, pileUp.mqSum - pileUp.delQual, pileUp.delQual)
+-        (rBase.toString + bcString, rBase.toString, callType, 100 - p, p)
++        (ref, alt, callType, 100L - p, p.toLong)
+       } else if (indelOk && !embedded && bc.isInsertion) {
+-        loc -= 1
+-        val rBase = region.refBase(loc)
++        val (pos, ref, alt) = anchored(region, locus, "", bcString)
++        loc = pos
+         val callType = if (bc.homoIndel) "1/1" else "0/1"
+-        val p = pileUp.insPct
++        // More reads can have an insertion than a base after it.
++        val p = pileUp.insPct min 100
+         //(rBase.toString, rBase + bcString, "1/1", depth - pileUp.insertions, pileUp.insertions)
+         //(rBase.toString, rBase + bcString, callType, pileUp.mqSum - pileUp.insQual, pileUp.insQual)
+-        (rBase.toString, rBase.toString + bcString, callType, 100 - p, p)
++        (ref, alt, callType, 100L - p, p.toLong)
+       } else if (bc.homo) {
+         val rBase = region.refBase(loc)
+         if (rBase == bc.base || bcString == "N")
+@@ -123,7 +137,7 @@ class Vcf(val file: File, val contigsWithSizes: List[(String, Int)] = Nil) {
+       filters ::= "Amb"
+     if (embedded) filters ::= "Del"
+     if (filters.isEmpty) filters ::= "PASS"
+-    val cBaseVcf = if (cBase == "N" || cBase == rBase) "." else cBase
++    val cBaseVcf = if ((cBase == "N" && rBase.length == 1) || cBase == rBase) "." else cBase
+     val filter = filters.mkString(";")
+ 
+     val ac = callType match {
+@@ -176,12 +190,9 @@ class Vcf(val file: File, val contigsWithSizes: List[(String, Int)] = Nil) {
+   }
+ 
+   def writeFixRecord(region: GenomeRegion, fix: GenomeRegion.Fix) = {
+-    val loc = fix._1 - 1
+-    val rBase = region.refBase(loc)
+-    val ref = rBase.toString + fix._2
+-    val alt = rBase.toString + fix._3
+-    val svlen = alt.length - ref.length
+-    val svend = loc + ref.length - 1
++    val (loc, ref, alt) = anchored(region, fix._1, fix._2, fix._3)
++    val svlen = fix._3.length - fix._2.length
++    val svend = fix._1 + fix._2.length - 1
+     val svtype = if (svlen < 0) "DEL" else "INS"
+     var line = region.name + tab + loc + tab + "." + tab
+     line += ref + tab + alt + tab + "." + tab + "PASS" + tab
+diff --git a/src/main/scala/org/broadinstitute/pilon/Version.scala b/src/main/scala/org/broadinstitute/pilon/Version.scala
+index 5a14550..c0272db 100644
+--- a/src/main/scala/org/broadinstitute/pilon/Version.scala
++++ b/src/main/scala/org/broadinstitute/pilon/Version.scala
+@@ -26,7 +26,7 @@ package org.broadinstitute.pilon
+ 
+ object Version {
+   val sbt = "[VERSION]"
+-  val date = "[DATE]"
+-  val commit = "[COMMIT]"
++  val date = "Thu Jan 28 13:00:45 2021 -0500"
++  val commit = "1.24"
+   def version = "Pilon version " + commit + " " + date
+ }

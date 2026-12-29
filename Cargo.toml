@@ -2,6 +2,8 @@
 name = "pilon-rs"
 version = "1.24.0"
 edition = "2021"
+# As noodles requires.
+rust-version = "1.88"
 license = "GPL-2.0-only"
 description = "Rust translation of Pilon genome assembly improvement and variant detection"
 repository = "https://github.com/henriksson-lab/pilon-rs"
@@ -19,5 +21,7 @@ cli = ["dep:clap"]
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"], optional = true }
-noodles = { version = "0.109", features = ["bam", "bgzf", "csi", "sam", "fasta", "core"] }
+# The zlib-rs backend is pure Rust, and noodles already uses it.
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+noodles = { version = "0.109", features = ["bam", "bgzf", "csi", "sam", "core"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

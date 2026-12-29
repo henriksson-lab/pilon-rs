@@ -173,7 +173,11 @@ impl LinkCluster {
     }
 
     pub fn near_end(&self, coord: i32, size: usize) -> bool {
-        coord < self.sigma || -coord > size as i32 - self.sigma
+        if coord < 0 {
+            -coord > size as i32 - self.sigma
+        } else {
+            coord < self.sigma
+        }
     }
     pub fn near_ends(&self) -> bool {
         self.near_end(self.min_coord1, self.seq1.1) && self.near_end(self.min_coord2, self.seq2.1)
@@ -261,7 +265,7 @@ pub fn find_clusters_internal(
 }
 
 pub fn analyze_strays(bam: &BamFile, config: &Config) {
-    println!(
+    logln!(
         "Analyzing large-scale structure using {}",
         bam.path.display()
     );
@@ -276,30 +280,30 @@ pub fn analyze_strays(bam: &BamFile, config: &Config) {
     links.reverse();
     for cluster in find_clusters(links, &scaffolds, bam.insert_size_sigma() as i32, 25) {
         if config.options.debug {
-            println!("{cluster}");
+            logln!("{cluster}");
         }
         if !cluster.valid() {
             continue;
         }
         let (first, second) = cluster.report_coords();
         if cluster.circular() {
-            print!("Circular element {}", cluster.seq1.0);
+            log!("Circular element {}", cluster.seq1.0);
         } else if cluster.scaffold_link() {
-            print!("Candidate scaffold link {first} to {second}");
+            log!("Candidate scaffold link {first} to {second}");
         } else if cluster.rearrangement() {
-            print!("Candidate rearrangement {first} connects to {second}");
+            log!("Candidate rearrangement {first} connects to {second}");
         } else {
-            print!("What is this? {cluster}");
+            log!("What is this? {cluster}");
         }
         if cluster.same_orientation() {
-            print!(" reversed");
+            log!(" reversed");
         }
-        println!(" ({} supporting links)", cluster.n_links);
+        logln!(" ({} supporting links)", cluster.n_links);
     }
 }
 
 pub fn analyze(bams: &[BamFile], config: &Config) {
-    println!("Analyze scaffolds");
+    logln!("Analyze scaffolds");
     for bam in bams.iter().filter(|bam| bam.bam_type == BamType::Jumps) {
         analyze_strays(bam, config);
     }
@@ -339,8 +343,10 @@ impl EndAlignment {
             .sum();
         let start = align.start;
         let end = align.end;
-        let unclipped_start = start - clipped_left as i32;
-        let unclipped_end = end + clipped_right as i32;
+        let [clipped_left, clipped_right] =
+            [clipped_left, clipped_right].map(|n| i32::try_from(n).unwrap_or(i32::MAX));
+        let unclipped_start = start.saturating_sub(clipped_left);
+        let unclipped_end = end.saturating_add(clipped_right);
         let end_length = END_MAX_LENGTH.min(length / 2);
         let left = unclipped_start < end_length
             && unclipped_end == end
@@ -420,10 +426,10 @@ impl<'a> EndAlignmentPair<'a> {
     }
 
     pub fn implied_length(&self) -> i32 {
-        ((self.second.unclipped_start - self.first.unclipped_start).abs()
-            + (self.second.unclipped_end - self.first.unclipped_end).abs()
-            + 1)
-            / 2
+        let distance = |a: i32, b: i32| i64::from(a.abs_diff(b));
+        let starts = distance(self.second.unclipped_start, self.first.unclipped_start);
+        let ends = distance(self.second.unclipped_end, self.first.unclipped_end);
+        i32::try_from((starts + ends + 1) / 2).unwrap_or(i32::MAX)
     }
 }
 
@@ -439,14 +445,12 @@ pub fn find_hgap_circles(bams: &[BamFile], config: &Config) -> io::Result<BTreeM
 }
 
 pub fn find_end_alignments(bam: &BamFile) -> io::Result<Vec<EndAlignment>> {
-    println!("analyzing unpaired in {}", bam.path.display());
+    logln!("analyzing unpaired in {}", bam.path.display());
     let dict = bam.get_seqs();
-    let mut reader = bam.reader()?;
     let mut ends = Vec::new();
-    for raw in reader.records() {
-        let raw = raw?;
+    bam.visit_all(|raw| {
         if raw.flags().is_unmapped() {
-            continue;
+            return Ok(());
         }
         let alignment = Alignment::new(raw)?;
         if let Some(seq) = alignment.reference.and_then(|id| dict.get(id)) {
@@ -455,14 +459,16 @@ pub fn find_end_alignments(bam: &BamFile) -> io::Result<Vec<EndAlignment>> {
                 ends.push(end);
             }
         }
-    }
+        Ok(())
+    })?;
     ends.reverse();
     Ok(ends)
 }
 
 pub fn find_circles(ends: &[EndAlignment], config: &Config) -> BTreeMap<String, i32> {
     let mut by_read: BTreeMap<&[u8], Vec<&EndAlignment>> = BTreeMap::new();
-    for end in ends {
+    // Reads without a name cannot be linked to each other.
+    for end in ends.iter().filter(|end| !end.name.is_empty()) {
         by_read.entry(&end.name).or_default().push(end);
     }
     let mut by_pair = BTreeMap::<_, Vec<EndAlignmentPair<'_>>>::new();
@@ -494,14 +500,14 @@ pub fn find_circles(ends: &[EndAlignment], config: &Config) -> BTreeMap<String, 
         let estimated = estimate_length(&estimates);
         circles.insert(contig, estimated);
         if config.options.verbose {
-            println!("{first} {second} {} {estimated}", pairs.len());
+            logln!("{first} {second} {} {estimated}", pairs.len());
             for pair in pairs {
-                println!("  {} {} {}", pair.first, pair.second, pair.implied_length());
+                logln!("  {} {} {}", pair.first, pair.second, pair.implied_length());
             }
         }
     }
     if !circles.is_empty() {
-        println!("Candidate circles: {circles:?}");
+        logln!("Candidate circles: {circles:?}");
     }
     circles
 }
@@ -511,7 +517,7 @@ pub fn estimate_length(estimates: &[i32]) -> i32 {
     while start + 1 < estimates.len() {
         let estimate = estimates[start];
         for i in start + 1..estimates.len() {
-            if estimates[i] > estimate + estimate / 5 || i == estimates.len() - 1 {
+            if estimates[i] > estimate.saturating_add(estimate / 5) || i == estimates.len() - 1 {
                 if i + 1 - start >= END_MIN_LINKS {
                     return estimates[(start + i) / 2];
                 }
@@ -519,5 +525,5 @@ pub fn estimate_length(estimates: &[i32]) -> i32 {
             }
         }
     }
-    estimates[estimates.len() / 2]
+    estimates.get(estimates.len() / 2).copied().unwrap_or(0)
 }

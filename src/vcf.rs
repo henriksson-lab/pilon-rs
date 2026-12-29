@@ -11,6 +11,7 @@ use crate::{
     genome_region::{Fix, GenomeRegion},
     pilon::Config,
     region::Region,
+    utils::create_file,
     version::VERSION,
 };
 
@@ -25,7 +26,7 @@ impl Vcf {
         config: &Config,
     ) -> io::Result<Self> {
         let mut vcf = Self {
-            writer: BufWriter::new(File::create(path)?),
+            writer: create_file(path)?,
         };
         vcf.write_header(contigs, config)?;
         Ok(vcf)
@@ -45,19 +46,39 @@ impl Vcf {
         writeln!(self.writer, "##source=\"{VERSION}\"")?;
         writeln!(self.writer, "##PILON=\"{}\"", config.command_args.join(" "))?;
         if let Some(path) = &config.options.genome {
-            let path = std::path::absolute(path)?;
-            let path = path.to_string_lossy().replace('\\', "/");
-            let mut uri = if path.starts_with('/') {
+            // Like Java, keep "." and ".." in the path.
+            let path = if path.is_absolute() {
+                path.clone()
+            } else {
+                // The directory can be gone, but the path is only informative.
+                std::env::current_dir().map_or_else(|_| path.clone(), |dir| dir.join(path))
+            };
+            let mut path = path.to_string_lossy().into_owned();
+            if cfg!(windows) {
+                path = path.replace('\\', "/");
+            }
+            let mut uri = if cfg!(windows) && path.starts_with("//") {
+                // A network share keeps its two slashes.
+                String::from("file:////")
+            } else if path.starts_with('/') {
                 String::from("file:")
             } else {
                 String::from("file:/")
             };
-            for byte in path.bytes() {
-                if byte.is_ascii_alphanumeric() || b"/-_.~!$&'()*+,;=:@".contains(&byte) {
-                    uri.push(char::from(byte));
+            for character in path.chars() {
+                if character.is_ascii_alphanumeric()
+                    || "/-_.~!$&'()*+,;=:@".contains(character)
+                    || !(character.is_ascii()
+                        || character.is_control()
+                        || character.is_whitespace())
+                {
+                    if character != '/' || !uri.ends_with('/') {
+                        uri.push(character);
+                    }
                 } else {
-                    use std::fmt::Write as _;
-                    write!(&mut uri, "%{byte:02X}").unwrap();
+                    for byte in character.encode_utf8(&mut [0; 4]).bytes() {
+                        uri.push_str(&format!("%{byte:02X}"));
+                    }
                 }
             }
             writeln!(self.writer, "##reference={uri}")?;
@@ -89,31 +110,26 @@ impl Vcf {
         indel_ok: bool,
         config: &Config,
     ) -> io::Result<()> {
-        let indel_ok = indel_ok && index > 0;
         let mut loc = region.region.locus(index);
-        let pileup = &region.pileup_region.as_ref().unwrap().pileups[index];
+        let Some(pileup) = region.pileup_region.as_ref().map(|pileups| &pileups[index]) else {
+            return Err(io::Error::other("the region has no pileups"));
+        };
         let call = pileup.base_call(config.options.oldindel);
         let called = call.call_string(indel_ok);
         let depth = pileup.depth();
-        let base_dp = i64::from(call.base_sum as i32);
-        let alt_dp = i64::from(call.alt_base_sum as i32);
+        let base_dp = call.base_sum;
+        let alt_dp = call.alt_base_sum;
         let (reference, alternate, genotype, ref_dp, alt_dp) =
             if indel_ok && !embedded && call.indel() {
-                loc -= 1;
-                let anchor = char::from(region.ref_base(loc));
-                let (reference, alternate, p) = if call.is_deletion() {
-                    (
-                        format!("{anchor}{called}"),
-                        anchor.to_string(),
-                        pileup.del_pct(),
-                    )
+                let (from, to, p) = if call.is_deletion() {
+                    (call.deletion, &[][..], pileup.del_pct())
                 } else {
-                    (
-                        anchor.to_string(),
-                        format!("{anchor}{called}"),
-                        pileup.ins_pct(),
-                    )
+                    (&[][..], call.insertion, pileup.ins_pct())
                 };
+                let (reference, alternate);
+                (loc, reference, alternate) = anchored(region, loc, from, to);
+                // More reads can have an insertion than a base after it.
+                let p = p.min(100);
                 (
                     reference,
                     alternate,
@@ -157,7 +173,9 @@ impl Vcf {
             filters.push("PASS");
         }
         let filter = filters.join(";");
-        let alternate = if alternate == "N" || alternate == reference {
+        // After a deletion, an N is a base that is left.
+        let uncalled = alternate == "N" && reference.len() == 1;
+        let alternate = if uncalled || alternate == reference {
             "."
         } else {
             &alternate
@@ -205,17 +223,13 @@ impl Vcf {
         region: &GenomeRegion,
         (loc, from, to): &Fix,
     ) -> io::Result<()> {
-        let loc = *loc - 1;
-        if !region.region.in_region(loc) {
-            return Err(io::Error::other("can't fetch base outside region"));
-        }
-        let anchor = char::from(region.ref_base(loc));
+        let end = loc + from.len() as i32 - 1;
+        let (loc, reference, alternate) = anchored(region, *loc, from, to);
         let sv_len = to.len() as i32 - from.len() as i32;
-        let end = loc + from.len() as i32;
         let kind = if sv_len < 0 { "DEL" } else { "INS" };
         let imprecise = if to.contains(&b'N') { ";IMPRECISE" } else { "" };
-        writeln!(self.writer, "{}\t{loc}\t.\t{anchor}{}\t{anchor}{}\t.\tPASS\tSVTYPE={kind};SVLEN={sv_len};END={end}{imprecise}\tGT\t1/1",
-            region.name(), String::from_utf8_lossy(from), String::from_utf8_lossy(to))
+        writeln!(self.writer, "{}\t{loc}\t.\t{reference}\t{alternate}\t.\tPASS\tSVTYPE={kind};SVLEN={sv_len};END={end}{imprecise}\tGT\t1/1",
+            region.name())
     }
 
     pub fn write_dup(&mut self, region: &GenomeRegion, dup: &Region) -> io::Result<()> {
@@ -224,6 +238,30 @@ impl Vcf {
         writeln!(self.writer, "{}\t{loc}\t.\t{reference}\t<DUP>\t.\tPASS\tSVTYPE=DUP;SVLEN={};END={};IMPRECISE\tGT\t./.",
             region.name(), dup.size(), dup.stop)
     }
+}
+
+/// Position, REF and ALT of an event, sharing the base before it as VCF requires.
+/// An event at the first base of a contig shares the base after it instead.
+fn anchored(region: &GenomeRegion, loc: i32, from: &[u8], to: &[u8]) -> (i32, String, String) {
+    let text = |before: &[u8], event: &[u8], after: &[u8]| {
+        String::from_utf8_lossy(&[before, event, after].concat()).into_owned()
+    };
+    if loc > 1 {
+        let anchor = [region.ref_base(loc - 1)];
+        return (loc - 1, text(&anchor, from, b""), text(&anchor, to, b""));
+    }
+    let next = region.contig_bases.get(from.len()).copied();
+    let anchor: Vec<u8> = next.into_iter().collect();
+    let alternate = text(b"", to, &anchor);
+    (
+        loc,
+        text(b"", from, &anchor),
+        if alternate.is_empty() {
+            "<DEL>".into()
+        } else {
+            alternate
+        },
+    )
 }
 
 const HEADER_BEFORE_QUALITY: &str = concat!(

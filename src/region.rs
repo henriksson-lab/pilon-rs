@@ -36,10 +36,10 @@ impl Region {
         self.start + index as i32
     }
     pub fn size(&self) -> usize {
-        (self.stop + 1 - self.start).max(0) as usize
+        (i64::from(self.stop) + 1 - i64::from(self.start)).max(0) as usize
     }
     pub fn midpoint(&self) -> i32 {
-        (self.start + self.stop) / 2
+        (i64::from(self.start) + (i64::from(self.stop) - i64::from(self.start)) / 2) as i32
     }
 
     pub fn overlaps(&self, other: &Self) -> bool {

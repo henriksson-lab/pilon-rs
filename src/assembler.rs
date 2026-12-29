@@ -2,11 +2,13 @@
 // Rust translation of Pilon 1.24 Assembler.scala (2026-12-13).
 
 use std::{
-    collections::{hash_map::Entry, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     fmt,
 };
 
-use crate::{bam_file::Alignment, bases, pile_up::PileUp, pilon::Config, utils::pct};
+use crate::{
+    bam_file::Alignment, base_sum::BaseSum, bases, pile_up::PileUp, pilon::Config, utils::pct,
+};
 
 pub const MIN_DEPTH: i64 = 5;
 pub const MIN_EXTEND: usize = 20;
@@ -14,15 +16,70 @@ pub const MAX_BRANCHES: usize = 5;
 pub const MIN_NOVEL: usize = 200;
 pub const MIN_NOVEL_PCT: i64 = 50;
 
-type Kmer = Vec<u8>;
-type KmerGraph = HashMap<Kmer, Kmer>;
+type Kmer = Box<[u8]>;
+/// Maps a k-mer to the base that follows it.
+type KmerGraph = HashMap<Kmer, u8>;
+
+/// The part of a pileup that assembly needs. Indels never occur here, so this
+/// is a fraction of the size of a `PileUp`.
+#[derive(Default)]
+struct Evidence {
+    qual_sum: [i64; 4],
+    mq_sum: i64,
+    q_sum: i64,
+    count: [u32; 4],
+}
+
+impl Evidence {
+    fn add(&mut self, base: u8, qual: i64, mq: i64, min_qual: i64) {
+        if let Some(index) = bases::to_index(base).filter(|_| qual >= min_qual) {
+            self.count[index] += 1;
+            self.qual_sum[index] += qual * (mq + 1);
+            self.mq_sum += mq + 1;
+            self.q_sum += qual;
+        }
+    }
+
+    fn count(&self) -> i64 {
+        self.count.iter().map(|&n| i64::from(n)).sum()
+    }
+
+    fn pileup(&self) -> PileUp {
+        PileUp {
+            base_count: BaseSum {
+                sums: self.count.map(i64::from),
+            },
+            qual_sum: BaseSum {
+                sums: self.qual_sum,
+            },
+            mq_sum: self.mq_sum,
+            q_sum: self.q_sum,
+            ..PileUp::default()
+        }
+    }
+}
+
+/// Where a path last visited a k-mer, and how often.
+#[derive(Clone, Copy)]
+struct Visit {
+    last: usize,
+    count: usize,
+}
+
+/// A second way forward, taken after the first has been explored.
+struct Branch {
+    path_len: usize,
+    undo_len: usize,
+    next: u8,
+    branches: usize,
+}
 
 pub struct Assembler<'a> {
     pub min_depth: i64,
     pub config: &'a Config,
-    pileups: HashMap<Kmer, (usize, PileUp)>,
+    pileups: HashMap<Kmer, (u32, Evidence)>,
     pileup_table_size: usize,
-    next_pileup: usize,
+    next_pileup: u32,
     pub k_graph: KmerGraph,
     pub alt_graph: KmerGraph,
     pub n_reads: usize,
@@ -74,7 +131,7 @@ impl<'a> Assembler<'a> {
         self.n_reads += 1;
         self.n_bases += read.bases.len();
         if self.config.options.verbose && self.n_reads.is_multiple_of(10_000) {
-            print!("...{}", self.n_reads);
+            log!("...{}", self.n_reads);
         }
         if self.n_reads.is_multiple_of(100_000) {
             self.prune_pileups(2);
@@ -84,25 +141,21 @@ impl<'a> Assembler<'a> {
     pub fn add_to_pileups(&mut self, bases: &[u8], quals: &[u8], mq: i64) {
         let k = self.config.options.k;
         for (window, &qual) in bases.windows(k + 1).zip(quals.iter().skip(k)) {
-            let count = self.pileups.len();
-            let pileup = match self.pileups.entry(window[..k].to_vec()) {
-                Entry::Occupied(entry) => &mut entry.into_mut().1,
-                Entry::Vacant(entry) => {
-                    // Preserve the Scala hash table's traversal order for novel contig seeds.
-                    if count + 1 >= self.pileup_table_size * 3 / 4 {
-                        self.pileup_table_size *= 2;
-                    }
-                    let order = self.next_pileup;
-                    self.next_pileup += 1;
-                    &mut entry.insert((order, PileUp::default())).1
-                }
-            };
-            pileup.add(
-                window[k],
-                i64::from(qual as i8),
-                mq,
-                self.config.options.minqual,
-            );
+            let qual = i64::from(qual as i8);
+            let min_qual = self.config.options.minqual;
+            if let Some((_, evidence)) = self.pileups.get_mut(&window[..k]) {
+                evidence.add(window[k], qual, mq, min_qual);
+                continue;
+            }
+            // Preserve the Scala hash table's traversal order for novel contig seeds.
+            if self.pileups.len() + 1 >= self.pileup_table_size * 3 / 4 {
+                self.pileup_table_size *= 2;
+            }
+            let mut evidence = Evidence::default();
+            evidence.add(window[k], qual, mq, min_qual);
+            self.pileups
+                .insert(window[..k].into(), (self.next_pileup, evidence));
+            self.next_pileup += 1;
         }
     }
 
@@ -126,49 +179,40 @@ impl<'a> Assembler<'a> {
     pub fn graph_seq(&mut self, bases: &[u8]) {
         let k = self.config.options.k;
         for window in bases.windows(k + 1) {
-            let from = window[..k].to_vec();
-            let to = window[1..].to_vec();
-            let graph = if self.k_graph.get(&from).is_some_and(|next| *next != to) {
-                &mut self.alt_graph
-            } else {
-                &mut self.k_graph
-            };
-            Self::add_link(graph, from, to);
+            self.add_link(window[..k].into(), window[k]);
         }
     }
 
-    pub fn add_link(graph: &mut KmerGraph, from: Kmer, to: Kmer) {
-        graph.insert(from, to);
+    fn add_link(&mut self, kmer: Kmer, next: u8) {
+        if self.k_graph.get(&kmer).is_some_and(|&base| base != next) {
+            self.alt_graph.insert(kmer, next);
+        } else {
+            self.k_graph.insert(kmer, next);
+        }
     }
 
     pub fn build_graph(&mut self) {
         if self.config.options.debug {
-            println!("building kmer Graph");
+            logln!("building kmer Graph");
         }
         let pileups = std::mem::take(&mut self.pileups);
         self.pileup_table_size = 16;
         self.next_pileup = 0;
-        for (kmer, (_, pileup)) in pileups {
-            if pileup.depth() < self.min_depth {
+        for (kmer, (_, evidence)) in pileups {
+            if evidence.count() < self.min_depth {
                 continue;
             }
+            let pileup = evidence.pileup();
             let call = pileup.base_call(self.config.options.oldindel);
-            let mut next = kmer[1..].to_vec();
-            next.push(call.base);
-            let graph = if self.k_graph.get(&kmer).is_some_and(|n| *n != next) {
-                &mut self.alt_graph
+            if call.homo {
+                self.add_link(kmer, call.base);
             } else {
-                &mut self.k_graph
-            };
-            Self::add_link(graph, kmer.clone(), next);
-            if !call.homo {
-                let mut next = kmer[1..].to_vec();
-                next.push(call.alt_base);
-                Self::add_link(&mut self.alt_graph, kmer, next);
+                self.add_link(kmer.clone(), call.base);
+                self.alt_graph.insert(kmer, call.alt_base);
             }
         }
         if self.config.options.debug {
-            println!(
+            logln!(
                 "kmer graph: t={} mt={}",
                 self.k_graph.len(),
                 self.alt_graph.len()
@@ -178,32 +222,22 @@ impl<'a> Assembler<'a> {
 
     pub fn prune_pileups(&mut self, min_count: i64) {
         if self.config.options.debug {
-            print!("[prune {}", self.pileups.len());
+            log!("[prune {}", self.pileups.len());
         }
         self.pileups
-            .retain(|_, (_, pileup)| pileup.count() >= min_count);
+            .retain(|_, (_, evidence)| evidence.count() >= min_count);
         if self.config.options.debug {
-            print!("->{}]", self.pileups.len());
+            log!("->{}]", self.pileups.len());
         }
     }
 
-    pub fn kmer_path_string(kmers: &[Kmer]) -> Vec<u8> {
-        let Some((head, tail)) = kmers.split_first() else {
-            return Vec::new();
-        };
-        let mut sequence = head.clone();
-        sequence.extend(tail.iter().map(|kmer| *kmer.last().unwrap()));
-        sequence
-    }
-
-    pub fn note_kmer_loop(&mut self, reverse_index: usize, kmers: &[Kmer]) {
-        let length = reverse_index + 1;
+    fn note_loop(&mut self, sequence: &[u8]) {
+        let length = sequence.len();
         if self.loop_length == 0 || length < self.loop_length {
             self.loop_length = length;
-            self.loop_sequence = Self::kmer_path_string(&kmers[kmers.len() - length..]);
-            self.loop_sequence.truncate(length);
+            self.loop_sequence = sequence.to_vec();
             if self.config.options.verbose {
-                println!(
+                logln!(
                     "# loop {length}: {}",
                     String::from_utf8_lossy(&self.loop_sequence)
                 );
@@ -211,75 +245,118 @@ impl<'a> Assembler<'a> {
         }
     }
 
-    pub fn kmer_paths_forward(&mut self, mut kmers: Vec<Kmer>, branches: usize) -> Vec<Vec<Kmer>> {
+    /// Walk the graph from a k-mer, following up to `MAX_BRANCHES` nested branches.
+    ///
+    /// Branches share one path buffer and one table of visited k-mers, which is
+    /// rolled back when a branch ends.
+    fn walk_forward(&mut self, start: &[u8]) -> Vec<Vec<u8>> {
+        let k = start.len();
+        let k_graph = std::mem::take(&mut self.k_graph);
+        let alt_graph = std::mem::take(&mut self.alt_graph);
+        let mut paths = Vec::new();
+        let mut path = start.to_vec();
+        let mut visits: HashMap<&[u8], Visit> = HashMap::new();
+        let mut undo: Vec<(&[u8], Option<Visit>)> = Vec::new();
+        let mut pending: Vec<Branch> = Vec::new();
+        let mut branches = 0;
         loop {
-            let kmer = kmers.last().unwrap();
-            let Some(first) = self.k_graph.get(kmer).cloned() else {
-                return vec![kmers];
+            let at = path.len() - k;
+            let next = k_graph
+                .get_key_value(&path[at..])
+                .and_then(|(kmer, &first)| {
+                    let kmer = &kmer[..];
+                    let previous = visits.get(kmer).copied();
+                    let count = previous.map_or(1, |visit| visit.count + 1);
+                    visits.insert(kmer, Visit { last: at, count });
+                    undo.push((kmer, previous));
+
+                    let mut visited = |base| {
+                        path.push(base);
+                        let visit = visits.get(&path[at + 1..]).copied();
+                        path.pop();
+                        visit
+                    };
+                    let one = visited(first);
+                    let Some(&second) = alt_graph.get(kmer) else {
+                        if let Some(visit) = one {
+                            self.note_loop(&path[visit.last..=at]);
+                            if self.config.tr_safe || visit.count > 1 {
+                                return None;
+                            }
+                        }
+                        return Some(first);
+                    };
+                    let two = visited(second);
+                    // The current k-mer itself only counts as seen from an earlier visit.
+                    let seen = |visit: Option<Visit>| {
+                        visit.is_some_and(|visit| visit.last < at || visit.count > 1)
+                    };
+                    if seen(one) || seen(two) {
+                        let last = one.into_iter().chain(two).map(|visit| visit.last).min();
+                        self.note_loop(&path[last.unwrap_or(at)..=at]);
+                        if self.config.tr_safe {
+                            return None;
+                        }
+                    }
+                    match (seen(one), seen(two)) {
+                        (true, true) => None,
+                        (true, false) => Some(second),
+                        (false, true) => Some(first),
+                        (false, false) if branches >= MAX_BRANCHES => None,
+                        (false, false) => {
+                            branches += 1;
+                            pending.push(Branch {
+                                path_len: path.len(),
+                                undo_len: undo.len(),
+                                next: second,
+                                branches,
+                            });
+                            Some(first)
+                        }
+                    }
+                });
+            if let Some(base) = next {
+                path.push(base);
+                continue;
+            }
+            paths.push(path.clone());
+            let Some(branch) = pending.pop() else {
+                break;
             };
-            if let Some(second) = self.alt_graph.get(kmer).cloned() {
-                let prior = &kmers[..kmers.len() - 1];
-                let seen_first = prior.contains(&first);
-                let seen_second = prior.contains(&second);
-                if seen_first || seen_second {
-                    let one = kmers.iter().rev().position(|k| *k == first);
-                    let two = kmers.iter().rev().position(|k| *k == second);
-                    let index = one.into_iter().chain(two).max().unwrap();
-                    self.note_kmer_loop(index, &kmers);
-                    if self.config.tr_safe {
-                        return vec![kmers];
-                    }
-                }
-                match (seen_first, seen_second) {
-                    (true, true) => return vec![kmers],
-                    (true, false) => {
-                        kmers.push(second);
-                        continue;
-                    }
-                    (false, true) => {
-                        kmers.push(first);
-                        continue;
-                    }
-                    (false, false) => {}
-                }
-                if branches >= MAX_BRANCHES {
-                    return vec![kmers];
-                }
-                let mut other = kmers.clone();
-                kmers.push(first);
-                other.push(second);
-                let mut paths = self.kmer_paths_forward(kmers, branches + 1);
-                paths.extend(self.kmer_paths_forward(other, branches + 1));
-                return paths;
+            for (kmer, previous) in undo.drain(branch.undo_len..).rev() {
+                match previous {
+                    Some(visit) => visits.insert(kmer, visit),
+                    None => visits.remove(kmer),
+                };
             }
-            if let Some(index) = kmers.iter().rev().position(|k| *k == first) {
-                self.note_kmer_loop(index, &kmers);
-                if self.config.tr_safe || kmers.iter().filter(|kmer| **kmer == first).count() > 1 {
-                    return vec![kmers];
-                }
-            }
-            kmers.push(first);
+            path.truncate(branch.path_len);
+            path.push(branch.next);
+            branches = branch.branches;
         }
+        drop(visits);
+        drop(undo);
+        self.k_graph = k_graph;
+        self.alt_graph = alt_graph;
+        paths
     }
 
+    /// Paths from a starting sequence of exactly K bases, longest first.
     pub fn paths_forward(&mut self, starting_kmer: &[u8]) -> Vec<Vec<u8>> {
-        assert_eq!(starting_kmer.len(), self.config.options.k);
+        if starting_kmer.is_empty() || starting_kmer.len() != self.config.options.k {
+            return Vec::new();
+        }
         if self.k_graph.is_empty() {
             self.build_graph();
         }
         if self.config.options.debug {
-            print!("pathsForward: {}", String::from_utf8_lossy(starting_kmer));
+            log!("pathsForward: {}", String::from_utf8_lossy(starting_kmer));
         }
-        let mut paths: Vec<_> = self
-            .kmer_paths_forward(vec![starting_kmer.to_vec()], 0)
-            .iter()
-            .map(|kmers| Self::kmer_path_string(kmers))
-            .collect();
+        let mut paths = self.walk_forward(starting_kmer);
         paths.sort_by_key(|path| std::cmp::Reverse(path.len()));
         if self.config.options.debug {
-            println!(": {} paths", paths.len());
+            logln!(": {} paths", paths.len());
             for path in &paths {
-                println!("  [{}]{}", path.len(), String::from_utf8_lossy(path));
+                logln!("  [{}]{}", path.len(), String::from_utf8_lossy(path));
             }
         }
         paths
@@ -317,22 +394,21 @@ impl<'a> Assembler<'a> {
             .collect()
     }
 
+    /// Walk from both anchors. Also returns the sequence of a loop if there is one.
     pub fn multi_bridge(
         &mut self,
         left: &[u8],
         right: &[u8],
     ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<u8>) {
-        (
-            self.try_forward(left),
-            self.try_reverse(right),
-            self.loop_sequence.clone(),
-        )
+        let forward = self.try_forward(left);
+        let reverse = self.try_reverse(right);
+        (forward, reverse, self.loop_sequence.clone())
     }
 
     pub fn novel(&mut self, reference: &mut Assembler<'_>) -> Vec<Vec<u8>> {
         let k = self.config.options.k;
         if self.config.options.verbose {
-            println!("Assembling novel sequence: {self}, ref {reference}");
+            logln!("Assembling novel sequence: {self}, ref {reference}");
         }
         self.prune_pileups(MIN_DEPTH);
         let mut seeds: Vec<_> = self
@@ -361,8 +437,8 @@ impl<'a> Assembler<'a> {
             let reverse = self.paths_reverse(&seed);
             let path = [&reverse[0][..], &forward[0][k..]].concat();
             for kmer in path.windows(k) {
-                used.insert(kmer.to_vec());
-                used.insert(bases::reverse_complement(kmer));
+                used.insert(Kmer::from(kmer));
+                used.insert(bases::reverse_complement(kmer).into());
             }
             if path.len() >= MIN_NOVEL {
                 paths.push(path);
@@ -380,7 +456,7 @@ impl<'a> Assembler<'a> {
                 reference.add_graph_seq(path);
                 if self.config.options.verbose {
                     let percent = pct(novel as i64, (path.len() - k + 1) as i64);
-                    println!(
+                    logln!(
                         "novel {} {percent}% {}",
                         path.len(),
                         String::from_utf8_lossy(path)

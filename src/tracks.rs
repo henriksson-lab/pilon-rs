@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Rust translation of Pilon 1.24 Tracks.scala (2026-12-13).
 
-use std::{
-    fs::File,
-    io::{self, BufWriter, Write},
-};
+use std::io::{self, Write};
 
 use crate::{
     genome_file::GenomeFile, genome_region::GenomeRegion, normal_distribution::NormalDistribution,
-    pilon::Config, region::Region,
+    pilon::Config, region::Region, utils::create_file,
 };
 
 pub struct Tracks<'a> {
@@ -36,6 +33,11 @@ impl<'a> Tracks<'a> {
         self.weighted_qual_track("WeightedQual.wig")?;
         self.weighted_mq_track("WeightedMq.wig")?;
         self.gc_track("GC.wig")
+    }
+
+    fn check_evidence(&self) -> io::Result<()> {
+        let mut regions = self.reference.regions.iter().flat_map(|(_, part)| part);
+        regions.try_for_each(GenomeRegion::check_evidence)
     }
 
     pub fn changes_track(&self, file: &str) -> io::Result<()> {
@@ -196,9 +198,10 @@ impl<'a> Tracks<'a> {
         values: impl Fn(&'a GenomeRegion) -> F,
         opts: &str,
     ) -> io::Result<()> {
+        self.check_evidence()?;
         let path = self.config.output_file(file);
-        println!("Creating {name} track in file {}", path.display());
-        let mut writer = BufWriter::new(File::create(path)?);
+        logln!("Creating {name} track in file {}", path.display());
+        let mut writer = create_file(path)?;
         write!(
             writer,
             "track type=wiggle_0 graphType=line color=0,0,255 altColor=255,0,0 name=\"{name}\""
@@ -242,9 +245,10 @@ impl<'a> Tracks<'a> {
     }
 
     pub fn make_bed_track(&self, file: &str, name: &str, opts: &str) -> io::Result<()> {
+        self.check_evidence()?;
         let path = self.config.output_file(file);
-        println!("Creating {name} track in file {}", path.display());
-        let mut writer = BufWriter::new(File::create(path)?);
+        logln!("Creating {name} track in file {}", path.display());
+        let mut writer = create_file(path)?;
         write!(
             writer,
             "track description=\"Issues found by Pilon\" name=\"{name}\""

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Rust translation of Pilon 1.24 Pilon.scala (2026-12-13).
 
-#[cfg(feature = "cli")]
-use std::process::ExitCode;
 use std::{io, path::PathBuf};
+#[cfg(feature = "cli")]
+use std::{io::Write as _, process::ExitCode};
 
 #[cfg(feature = "cli")]
 use crate::version::VERSION;
@@ -13,11 +13,15 @@ use clap::{CommandFactory, FromArgMatches, Parser};
 use crate::{
     bam_file::{BamFile, BamType, ReadType},
     genome_file::GenomeFile,
+    utils::in_file,
 };
 
 pub const FIX_CHOICES: &[&str] = &["snps", "indels", "gaps", "local"];
 pub const EXPERIMENTAL_FIX_CHOICES: &[&str] = &["amb", "breaks", "circles", "novel", "scaffolds"];
 pub const MIN_MIN_DEPTH: i64 = 5;
+/// Keeps coordinates derived from K within range; no read has k-mers this long.
+const MAX_K: usize = 1_000_000;
+const MAX_MIN_GAP: usize = 100_000_000;
 
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "cli", derive(Parser))]
@@ -26,6 +30,7 @@ pub const MIN_MIN_DEPTH: i64 = 5;
     command(
         name = "pilon",
         disable_version_flag = true,
+        args_override_self = true,
         about = "Improve a genome assembly and detect variants using aligned reads"
     )
 )]
@@ -55,42 +60,65 @@ pub struct Options {
     #[cfg_attr(feature = "cli", arg(long))]
     pub nanopore: Vec<PathBuf>,
     /// Prefix for output files.
-    #[cfg_attr(feature = "cli", arg(long, default_value = "pilon"))]
+    #[cfg_attr(
+        feature = "cli",
+        arg(long, default_value = "pilon", allow_hyphen_values = true)
+    )]
     pub output: String,
     /// Directory for assembly, reports, and tracks.
-    #[cfg_attr(feature = "cli", arg(long))]
+    #[cfg_attr(feature = "cli", arg(long, value_parser = parse_directory()))]
     pub outdir: Option<PathBuf>,
     /// Write a report of the changes applied to the assembly.
     #[cfg_attr(feature = "cli", arg(long))]
     pub changes: bool,
     /// Contigs or contig:start-stop ranges, supplied inline or in a file.
-    #[cfg_attr(feature = "cli", arg(long))]
+    #[cfg_attr(feature = "cli", arg(long, allow_hyphen_values = true))]
     pub targets: Option<String>,
     /// Maximum size of each processing region.
     #[cfg_attr(feature = "cli", arg(long, default_value_t = 10_000_000))]
     pub chunksize: usize,
     /// Quality assigned to reads with missing base qualities.
-    #[cfg_attr(feature = "cli", arg(long, default_value_t = 10))]
+    #[cfg_attr(
+        feature = "cli",
+        arg(long, default_value_t = 10, allow_negative_numbers = true)
+    )]
     pub defaultqual: i8,
     /// Number of bases to ignore at each end of an aligned read.
-    #[cfg_attr(feature = "cli", arg(long, default_value_t = 10))]
+    #[cfg_attr(feature = "cli", arg(long, default_value_t = 10, value_parser = parse_length, allow_negative_numbers = true))]
     pub flank: usize,
-    #[cfg_attr(feature = "cli", arg(long, default_value_t = 100_000, hide = true))]
+    #[cfg_attr(
+        feature = "cli",
+        arg(
+            long,
+            default_value_t = 100_000,
+            hide = true,
+            allow_negative_numbers = true
+        )
+    )]
     pub gapmargin: i32,
     /// K-mer length used for local assembly.
     #[cfg_attr(feature = "cli", arg(long = "K", default_value_t = 47))]
     pub k: usize,
     /// Minimum support to call a change, as an absolute depth or a fraction of mean coverage.
-    #[cfg_attr(feature = "cli", arg(long, default_value_t = 0.1))]
+    #[cfg_attr(
+        feature = "cli",
+        arg(long, default_value_t = 0.1, allow_negative_numbers = true)
+    )]
     pub mindepth: f64,
     /// Minimum length of a gap left open by local reassembly.
-    #[cfg_attr(feature = "cli", arg(long, default_value_t = 10))]
+    #[cfg_attr(feature = "cli", arg(long, default_value_t = 10, value_parser = parse_length, allow_negative_numbers = true))]
     pub mingap: usize,
     /// Minimum mapping quality for pileup evidence.
-    #[cfg_attr(feature = "cli", arg(long, default_value_t = 0))]
+    #[cfg_attr(
+        feature = "cli",
+        arg(long, default_value_t = 0, allow_negative_numbers = true)
+    )]
     pub minmq: i64,
     /// Minimum base quality for pileup evidence.
-    #[cfg_attr(feature = "cli", arg(long, default_value_t = 0))]
+    #[cfg_attr(
+        feature = "cli",
+        arg(long, default_value_t = 0, allow_negative_numbers = true)
+    )]
     pub minqual: i64,
     /// Select correction modes from snps, indels, gaps, local, all, none, or bases.
     #[cfg_attr(feature = "cli", arg(long, allow_hyphen_values = true))]
@@ -136,7 +164,7 @@ pub struct Options {
     #[cfg_attr(feature = "cli", arg(long))]
     pub debug: bool,
     /// Deprecated thread setting accepted for compatibility.
-    #[cfg_attr(feature = "cli", arg(long))]
+    #[cfg_attr(feature = "cli", arg(long, allow_hyphen_values = true))]
     pub threads: Option<String>,
 }
 
@@ -185,6 +213,20 @@ impl Default for Options {
     }
 }
 
+/// Accept an empty directory name, which means the current directory.
+#[cfg(feature = "cli")]
+fn parse_directory() -> impl clap::builder::TypedValueParser<Value = PathBuf> {
+    use clap::builder::{OsStringValueParser, TypedValueParser};
+    OsStringValueParser::new().map(PathBuf::from)
+}
+
+/// Pilon accepts negative lengths, which act like zero.
+#[cfg(feature = "cli")]
+fn parse_length(text: &str) -> Result<usize, String> {
+    let length: i64 = text.parse().map_err(|error| format!("{error}"))?;
+    usize::try_from(length.max(0)).map_err(|error| error.to_string())
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub options: Options,
@@ -225,22 +267,35 @@ impl Config {
         }
         options.vcf |= options.variant;
         options.verbose |= options.debug;
-        if options.chunksize == 0 || options.k == 0 {
-            return Err(io::Error::other("--chunksize and --K must be positive"));
-        }
-        Ok(Self {
+        options.targets = options.targets.filter(|targets| !targets.is_empty());
+        let config = Self {
             options,
             fix_list,
             command_args,
             tr_safe: true,
-        })
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Check settings that the algorithms rely on.
+    pub(crate) fn validate(&self) -> io::Result<()> {
+        if self.options.chunksize == 0 || self.options.k == 0 {
+            return Err(io::Error::other("--chunksize and --K must be positive"));
+        }
+        if self.options.k > MAX_K {
+            return Err(io::Error::other(format!("--K must be at most {MAX_K}")));
+        }
+        if self.options.mingap > MAX_MIN_GAP {
+            return Err(io::Error::other(format!(
+                "--mingap must be at most {MAX_MIN_GAP}"
+            )));
+        }
+        Ok(())
     }
 
     pub fn fixes(&self, what: &str) -> bool {
         self.fix_list.iter().any(|mode| mode == what)
-    }
-    pub fn long_read(&self) -> bool {
-        !self.options.pacbio.is_empty() || !self.options.nanopore.is_empty()
     }
 
     pub fn strays(&self) -> bool {
@@ -252,10 +307,16 @@ impl Config {
 
     pub fn output_file(&self, suffix: &str) -> PathBuf {
         let name = format!("{}{suffix}", self.options.output);
-        self.options
-            .outdir
-            .as_ref()
-            .map_or_else(|| PathBuf::from(&name), |dir| dir.join(&name))
+        match &self.options.outdir {
+            // Like Pilon, append the name even if it is an absolute path.
+            Some(dir) if !dir.as_os_str().is_empty() => {
+                let mut path = dir.clone().into_os_string();
+                path.push("/");
+                path.push(name);
+                path.into()
+            }
+            _ => name.into(),
+        }
     }
 }
 
@@ -263,7 +324,7 @@ pub fn parse_fix_list(fixes: &mut Vec<String>, list: &str) -> io::Result<()> {
     if !list.starts_with(['+', '-']) {
         fixes.clear();
     }
-    for item in list.split(',') {
+    for item in list.trim_end_matches(',').split(',') {
         match item {
             "all" | "default" => {
                 for &mode in FIX_CHOICES {
@@ -272,7 +333,7 @@ pub fn parse_fix_list(fixes: &mut Vec<String>, list: &str) -> io::Result<()> {
             }
             "none" => fixes.clear(),
             _ => {
-                let key = item.trim_start_matches(['+', '-']);
+                let key = item.strip_prefix(['+', '-']).unwrap_or(item);
                 let modes = if key == "bases" {
                     &["snps", "indels"][..]
                 } else {
@@ -285,7 +346,7 @@ pub fn parse_fix_list(fixes: &mut Vec<String>, list: &str) -> io::Result<()> {
                     return Err(io::Error::other(format!("unknown fix option {item}")));
                 }
                 if EXPERIMENTAL_FIX_CHOICES.contains(&key) {
-                    println!("Warning: experimental fix option {item}");
+                    logln!("Warning: experimental fix option {item}");
                 }
                 for &mode in modes {
                     if item.starts_with('-') {
@@ -311,7 +372,7 @@ pub fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().collect();
     let matches = Options::command().get_matches_from(&args);
     let options = Options::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-    println!("{VERSION}");
+    logln!("{VERSION}");
     if options.version {
         return ExitCode::SUCCESS;
     }
@@ -320,7 +381,8 @@ pub fn main() -> ExitCode {
         directives.extend(indices.zip(options.fix.iter().cloned().map(FixDirective::List)));
     }
     if options.variant {
-        directives.push((matches.index_of("variant").unwrap(), FixDirective::Variant));
+        let index = matches.index_of("variant").unwrap_or(usize::MAX);
+        directives.push((index, FixDirective::Variant));
     }
     directives.sort_by_key(|(index, _)| *index);
     let mut inputs = Vec::new();
@@ -346,7 +408,7 @@ pub fn main() -> ExitCode {
         return match Options::command().print_help() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("{error}");
+                let _ = writeln!(io::stderr(), "{error}");
                 ExitCode::FAILURE
             }
         };
@@ -362,7 +424,8 @@ pub fn main() -> ExitCode {
     {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{error}");
+            // Unlike `eprintln`, this does not panic if standard error is closed.
+            let _ = writeln!(io::stderr(), "{error}");
             ExitCode::FAILURE
         }
     }
@@ -373,10 +436,15 @@ pub fn run(
     inputs: impl IntoIterator<Item = (PathBuf, BamType, ReadType)>,
 ) -> io::Result<()> {
     if config.options.threads.is_some() {
-        println!("--threads argument no longer supported; ignoring!");
+        logln!("--threads argument no longer supported; ignoring!");
     }
-    if let Some(dir) = &config.options.outdir {
-        std::fs::create_dir_all(dir)?;
+    if let Some(dir) = config
+        .options
+        .outdir
+        .as_ref()
+        .filter(|dir| !dir.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(dir).map_err(in_file(dir))?;
     }
     let mut inputs: Vec<_> = inputs
         .into_iter()
@@ -393,9 +461,9 @@ pub fn run(
         .genome
         .as_ref()
         .ok_or_else(|| io::Error::other("Must specify --genome"))?;
-    println!("Genome: {}", reference.display());
+    logln!("Genome: {}", reference.display());
     let mut genome = GenomeFile::new(reference, config)?;
-    println!("Fixing {}", config.fix_list.join(", "));
+    logln!("Fixing {}", config.fix_list.join(", "));
     genome.process_regions(&mut inputs, config)
 }
 

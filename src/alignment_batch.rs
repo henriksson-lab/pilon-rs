@@ -7,6 +7,8 @@ use noodles::sam::{
     alignment::record::{cigar::Op, Flags},
 };
 
+use crate::bam_file::cigar_lengths;
+
 /// The alignment fields used for polishing base substitutions and small indels.
 /// Coordinates are one-based and the end is inclusive.
 pub struct PileupRead<'a> {
@@ -65,7 +67,7 @@ impl AlignmentBatch {
     }
 
     /// Append a positioned alignment. Scores are numeric Phred values.
-    /// Use an empty quality slice to indicate missing qualities.
+    /// Use empty slices for a missing sequence or missing qualities.
     pub fn push(&mut self, reference: usize, read: PileupRead<'_>) -> io::Result<()> {
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
         let reference = self
@@ -74,26 +76,17 @@ impl AlignmentBatch {
             .ok_or_else(|| invalid("invalid alignment reference ID"))?;
         if read.start <= 0
             || read.end < read.start - 1
+            || read.cigar.iter().any(|op| op.len() > i32::MAX as usize)
             || (!read.qualities.is_empty() && read.qualities.len() != read.bases.len())
         {
             return Err(invalid("invalid alignment coordinates or qualities"));
         }
         let mapq = u8::try_from(read.mapq).map_err(|_| invalid("invalid mapping quality"))?;
-        let reference_span: usize = read
-            .cigar
-            .iter()
-            .filter(|op| op.kind().consumes_reference())
-            .map(|op| op.len())
-            .sum();
-        let read_span: usize = read
-            .cigar
-            .iter()
-            .filter(|op| op.kind().consumes_read())
-            .map(|op| op.len())
-            .sum();
+        let (reference_span, read_span) = cigar_lengths(read.cigar);
         if (reference_span as i64 != i64::from(read.end) - i64::from(read.start) + 1)
             || (!read.cigar.is_empty()
-                && read_span != read.bases.len()
+                && !read.bases.is_empty()
+                && read_span != read.bases.len() as u64
                 && !read.flags.is_secondary())
         {
             return Err(invalid("alignment lengths do not match CIGAR"));
@@ -114,7 +107,9 @@ impl AlignmentBatch {
         let block = offset(reference.blocks.len() - 1)?;
         let payload = &mut reference.blocks[block as usize];
         let base_start = payload.bytes.len() as u32;
-        payload.bytes.extend_from_slice(read.bases);
+        payload
+            .bytes
+            .extend(read.bases.iter().map(u8::to_ascii_uppercase));
         let base_end = payload.bytes.len() as u32;
         payload.bytes.extend_from_slice(read.qualities);
         let quality_end = payload.bytes.len() as u32;

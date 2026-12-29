@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use pilon::{
     assembler::{Assembler, MIN_DEPTH},
     gap_filler::GapFiller,
@@ -20,10 +18,7 @@ fn config() -> Config {
 }
 
 fn region(reference: &[u8]) -> GenomeRegion {
-    GenomeRegion::new(
-        Region::new("contig", 1, reference.len() as i32),
-        Arc::from(reference),
-    )
+    GenomeRegion::new(Region::new("contig", 1, reference.len() as i32), reference).unwrap()
 }
 
 #[test]
@@ -72,7 +67,7 @@ fn region_motifs_fold_case_through_base_at() {
 }
 
 #[test]
-fn max_break_uses_upstreams_coverage_indices_and_keeps_first_tie() {
+fn max_break_keeps_first_tie() {
     let config = config();
     let mut region = region(&[b'A'; 280]);
     region.frag_coverage[104] = 10;
@@ -80,6 +75,32 @@ fn max_break_uses_upstreams_coverage_indices_and_keeps_first_tie() {
     region.frag_coverage[107] = 20;
     region.initialize_pileups(&config);
     region.pileup_region.as_mut().unwrap().read_count = 1;
-    region.post_process(&[], &config);
-    assert_eq!(region.max_break(&Region::new("contig", 4, 8)), 6);
+    region.post_process(&[], &config).unwrap();
+    assert_eq!(region.max_break(&Region::new("contig", 4, 8)), 7);
+}
+
+#[test]
+fn smoothing_starts_with_the_first_full_window() {
+    let smooth = GenomeRegion::smooth(&[9, 0, 0, 0, 0, 4], 4);
+    assert_eq!(smooth, [2, 2, 0, 1, 1, 1]);
+    assert_eq!(GenomeRegion::smooth(&[1, 2, 4, 5], 4), [3; 4]);
+}
+
+#[test]
+fn motifs_continue_past_the_region() {
+    let mut region = GenomeRegion::new(Region::new("contig", 3, 5), b"CCAGGGGT").unwrap();
+    region.exclude_motifs(true);
+    assert_eq!(region.excluded, [true, true, false]);
+}
+
+#[test]
+fn several_fixes_are_applied_together() {
+    let mut region = region(b"ACGTACGT");
+    let fixes = [
+        (9, Vec::new(), b"GG".to_vec()),
+        (5, b"AC".to_vec(), Vec::new()),
+        (2, b"C".to_vec(), b"T".to_vec()),
+    ];
+    region.fix_issues(&fixes, &config());
+    assert_eq!(region.bases, b"ATGTGTGG");
 }

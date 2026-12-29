@@ -6,23 +6,16 @@ use std::fmt;
 #[derive(Clone, Debug)]
 pub struct NormalDistribution {
     pub mean: f64,
-    pub median: f64,
     pub moments: Vec<f64>,
     n: usize,
 }
 
 impl NormalDistribution {
+    /// Compute at least two moments. All of them are NaN for an empty sample.
     pub fn new<T: Copy + Into<f64>>(values: &[T], n_moments: usize) -> Self {
-        assert!(!values.is_empty() && n_moments > 1);
+        let n_moments = n_moments.max(2);
         let n = values.len();
-        let value = |i: usize| values[i].into();
         let mean = values.iter().map(|&v| v.into()).sum::<f64>() / n as f64;
-        // The Scala implementation obtains its middle values from the original sample.
-        let median = if n.is_multiple_of(2) {
-            (value(n / 2) + value(n / 2 - 1)) / 2.0
-        } else {
-            value(n / 2)
-        };
         let mut moments = vec![mean];
         for order in 2..=n_moments {
             let sum: f64 = values
@@ -31,11 +24,23 @@ impl NormalDistribution {
                 .sum();
             moments.push((sum / n as f64).powf(1.0 / order as f64));
         }
-        Self {
-            mean,
-            median,
-            moments,
-            n,
+        Self { mean, moments, n }
+    }
+
+    /// The median of a sample, or NaN if it is empty.
+    pub fn median<T: Copy + Into<f64>>(values: &[T]) -> f64 {
+        let mut values: Vec<f64> = values.iter().map(|&v| v.into()).collect();
+        let half = values.len() / 2;
+        let even = values.len().is_multiple_of(2);
+        if values.is_empty() {
+            return f64::NAN;
+        }
+        let (low, &mut middle, _) = values.select_nth_unstable_by(half, f64::total_cmp);
+        if even {
+            let below = low.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            (below + middle) / 2.0
+        } else {
+            middle
         }
     }
 

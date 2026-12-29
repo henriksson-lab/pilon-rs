@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Compare Rust output with a local Pilon 1.24 release JAR."""
+"""Compare Rust output with Pilon 1.24, built with the fixes in upstream_fixes.patch."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import difflib
 from pathlib import Path
 from random import Random
@@ -82,6 +83,21 @@ def circular_reads(reference):
     return [record for _, record in sorted(records)]
 
 
+def wrapped_reads(genome, reference):
+    """Reads around a circle, split where the contig ends."""
+    records = []
+    length = 1500
+    for start in range(0, len(genome), 15):
+        sequence = (genome * 2)[start:start + length]
+        aligned = min(length, len(reference) - start)
+        cigar = f"{aligned}M{length - aligned}S" if aligned < length else f"{length}M"
+        records.append((start, sam_record(f"w{start}", 0, start + 1, cigar, sequence)))
+        clip = len(genome) - start
+        if clip < length:
+            records.append((0, sam_record(f"w{start}", 2048, 1, f"{clip}S{length - clip}M", sequence)))
+    return [record for _, record in sorted(records)]
+
+
 def local_reads(reference):
     for start in range(0, len(reference) - 120, 3):
         if start < 650 < start + 120:
@@ -94,13 +110,20 @@ def local_reads(reference):
             yield sam_record(f"r{start}_{copy}", 0, start + offset + 1, cigar, reference[start:start + 120])
 
 
+def make_genome(case):
+    length = 6000 if case.startswith("circles-") else 1500
+    return "".join(Random(31).choices("ACGT", k=length))
+
+
 def make_fixture(work, case):
-    sequence = "".join(Random(31).choices("ACGT", k=1500))
+    sequence = make_genome(case)
     reference = sequence
     if case in {"gaps", "novel"}:
         reference = sequence[:690] + "N" * 25 + sequence[715:]
     elif case == "circles":
         reference = sequence[-300:] + sequence + sequence[:300]
+    elif case.startswith("circles-"):
+        reference = sequence + sequence[:int(case.split("-")[1])]
     elif case == "local":
         extra = "".join(Random(42).choices("ACGT", k=45))
         reference = sequence[:650] + extra + sequence[650:]
@@ -113,6 +136,8 @@ def make_fixture(work, case):
             out.writelines(paired_reads(sequence))
         elif case == "circles":
             out.writelines(circular_reads(reference))
+        elif case.startswith("circles-"):
+            out.writelines(wrapped_reads(sequence, reference))
         elif case == "local":
             out.writelines(local_reads(sequence))
         else:
@@ -147,47 +172,66 @@ def compare(upstream, candidate):
             raise AssertionError("\n".join(list(difference)[:32]))
 
 
+CASES = ["bases", "paired", "auto", "diploid", "gaps", "local", "novel",
+         "nanopore", "missing-quality", "targets", "variant", "circles", "circles-0", "circles-51", "circles-282"]
+
+
+def run_case(java, rust, directory, case):
+    work = Path(directory) / case
+    work.mkdir()
+    fasta, bam = make_fixture(work, case)
+    mode = {"auto": "all", "gaps": "all", "local": "local", "novel": "all,novel",
+            "circles": "all,circles", "variant": "all"}.get(case, "circles" if "circles" in case else "bases")
+    read_type = {"paired": "--frags", "auto": "--bam", "nanopore": "--nanopore"}.get(case, "--unpaired")
+    args = ["--genome", fasta, read_type, bam, "--changes", "--vcf", "--tracks", "--fix", mode,
+            "--minmq", "60", "--minqual", "3", "--mindepth", "0.25"]
+    if case == "diploid":
+        args += ["--diploid", "--iupac", "--vcfqe"]
+    if case == "gaps":
+        args += ["--dumpreads"]
+    if case == "targets":
+        args += ["--targets", "ctg:110-1350"]
+    if case == "variant":
+        args += ["--variant"]
+    run_pilon(java, args, work / "java")
+    run_pilon(rust, args, work / "rust")
+    if case == "local":
+        assert "BreakFix" in (work / "java" / "run.log").read_text()
+    if case.startswith("circles"):
+        expected_log = (work / "java" / "run.log").read_text()
+        actual_log = (work / "rust" / "run.log").read_text()
+        assert "Candidate circles:" in expected_log and "Candidate circles:" in actual_log
+        assert "ClosedCircle" in expected_log and "ClosedCircle" in actual_log
+        genome = make_genome(case)
+        closed = "".join((work / "rust" / "pilon.fasta").read_text().splitlines()[1:])
+        assert len(closed) == len(genome) and closed in genome * 2, len(closed)
+    compare(work / "java", work / "rust")
+    return case
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("jar", type=Path)
     parser.add_argument("rust", type=Path)
+    parser.add_argument("--jobs", type=int, default=4, help="cases to run at once (each JVM may use 1 GB)")
     options = parser.parse_args()
-    java = ["java", "-Xmx1g", "-jar", options.jar.resolve()]
+    # Pilon formats VCF numbers with the JVM default locale; pin it so the decimal separator is a dot.
+    java = ["java", "-Duser.language=en", "-Duser.country=US", "-Xmx1g", "-jar", options.jar.resolve()]
     rust = [options.rust.resolve()]
     assert subprocess.check_output(java + ["--version"]) == subprocess.check_output(rust + ["--version"])
+    failed = []
     with TemporaryDirectory(prefix="pilon-conformance-") as directory:
-        for case in ["bases", "paired", "auto", "diploid", "gaps", "local", "novel",
-                     "nanopore", "missing-quality", "targets", "variant", "circles"]:
-            work = Path(directory) / case
-            work.mkdir()
-            fasta, bam = make_fixture(work, case)
-            mode = {"auto": "all", "gaps": "all", "local": "local", "novel": "all,novel",
-                    "circles": "all,circles", "variant": "all"}.get(case, "bases")
-            read_type = {"paired": "--frags", "auto": "--bam", "nanopore": "--nanopore"}.get(case, "--unpaired")
-            args = ["--genome", fasta, read_type, bam, "--changes", "--vcf", "--tracks", "--fix", mode,
-                    "--minmq", "60", "--minqual", "3", "--mindepth", "0.25"]
-            if case == "diploid":
-                args += ["--diploid", "--iupac", "--vcfqe"]
-            if case == "gaps":
-                args += ["--dumpreads"]
-            if case == "targets":
-                args += ["--targets", "ctg:110-1350"]
-            if case == "variant":
-                args += ["--variant"]
-            if case == "circles":
-                # Pilon 1.24 cannot anchor a VCF fix for the left-end deletion.
-                args.remove("--vcf")
-            run_pilon(java, args, work / "java")
-            run_pilon(rust, args, work / "rust")
-            if case == "local":
-                assert "BreakFix" in (work / "java" / "run.log").read_text()
-            if case == "circles":
-                expected_log = (work / "java" / "run.log").read_text()
-                actual_log = (work / "rust" / "run.log").read_text()
-                assert "Candidate circles:" in expected_log and "Candidate circles:" in actual_log
-                assert "ClosedCircle" in expected_log and "ClosedCircle" in actual_log
-            compare(work / "java", work / "rust")
-            print(f"{case}: output files match", flush=True)
+        with ThreadPoolExecutor(max_workers=options.jobs) as pool:
+            futures = {case: pool.submit(run_case, java, rust, directory, case) for case in CASES}
+            for case, future in futures.items():
+                error = future.exception()
+                if error is None:
+                    print(f"{case}: output files match", flush=True)
+                else:
+                    failed.append(case)
+                    print(f"{case}: FAILED {type(error).__name__}\n{error}", flush=True)
+    if failed:
+        raise SystemExit(f"failed cases: {', '.join(failed)}")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,25 @@
 //! Rust translation of Pilon 1.24.
+
+/// Print progress. A closed or full standard output must not stop a run.
+macro_rules! log {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!(std::io::stdout(), $($arg)*);
+    }};
+}
+
+macro_rules! logln {
+    () => { log!("\n") };
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
 pub mod alignment_batch;
 pub mod assembler;
 pub mod bam_file;
+mod bam_input;
 pub mod base_sum;
 pub mod bases;
 pub mod gap_filler;

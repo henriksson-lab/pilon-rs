@@ -25,7 +25,20 @@ pub fn to_base_pair(_first: usize, _second: usize) -> u8 {
 }
 
 pub fn complement(base: u8) -> u8 {
-    to_index(base).map_or(base, |index| to_base(complement_index(index)))
+    const FROM: &[u8] = b"ACGTRYKMBVDHacgtrykmbvdh";
+    const TO: &[u8] = b"TGCAYRMKVBHDtgcayrmkvbhd";
+    // Reads and references are almost entirely plain bases.
+    match base {
+        b'A' => b'T',
+        b'C' => b'G',
+        b'G' => b'C',
+        b'T' => b'A',
+        b'N' => b'N',
+        _ => FROM
+            .iter()
+            .position(|&code| code == base)
+            .map_or(base, |index| TO[index]),
+    }
 }
 
 pub fn complement_index(index: usize) -> usize {
@@ -59,5 +72,5 @@ pub fn base_match(iupac: u8, base: u8) -> bool {
     }
     let mask = IUPAC.iter().position(|&x| x == iupac);
     let bases = IUPAC.iter().position(|&x| x == base);
-    matches!((mask, bases), (Some(a), Some(b)) if a & b == b)
+    matches!((mask, bases), (Some(a), Some(b)) if b != 0 && a & b == b)
 }

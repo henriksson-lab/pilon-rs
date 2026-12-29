@@ -10,6 +10,24 @@ use crate::{
     utils::{pct, round_div},
 };
 
+/// Bases, and their mapping qualities, from long reads whose indels are ignored here.
+/// They say nothing about an indel.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Silent {
+    count: i32,
+    mq: i32,
+}
+
+impl Silent {
+    /// Count, or with a sign of -1 discount, a base.
+    pub(crate) fn add(&mut self, base: u8, mq: i64, sign: i32) {
+        if bases::to_index(base).is_some() {
+            self.count = self.count.saturating_add(sign);
+            self.mq = self.mq.saturating_add(sign * (mq + 1) as i32);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PileUp {
     pub base_count: BaseSum,
@@ -25,7 +43,9 @@ pub struct PileUp {
     pub ins_qual: i64,
     pub clips: i32,
     pub insertion_list: Vec<Vec<u8>>,
-    pub deletion_list: Vec<Vec<u8>>,
+    pub deletion_list: Vec<Deletion>,
+    pub(crate) silent_ins: Silent,
+    pub(crate) silent_del: Silent,
 }
 
 impl PileUp {
@@ -86,7 +106,7 @@ impl PileUp {
         self.insertions += 1;
     }
 
-    pub fn add_deletion(&mut self, deletion: Vec<u8>, qual: i64, mq: i64) {
+    pub fn add_deletion(&mut self, deletion: Deletion, qual: i64, mq: i64) {
         self.mq_sum += mq + 1;
         self.del_qual += mq + 1;
         self.q_sum += qual;
@@ -98,10 +118,18 @@ impl PileUp {
         self.qual_sum.sum() + self.ins_qual + self.del_qual
     }
     pub fn ins_pct(&self) -> i64 {
-        pct(self.ins_qual, self.mq_sum).max(pct(self.insertions, self.count()))
+        let (mq, count) = (
+            i64::from(self.silent_ins.mq),
+            i64::from(self.silent_ins.count),
+        );
+        pct(self.ins_qual, self.mq_sum - mq).max(pct(self.insertions, self.count() - count))
     }
     pub fn del_pct(&self) -> i64 {
-        pct(self.del_qual, self.mq_sum).max(pct(self.deletions, self.depth()))
+        let (mq, count) = (
+            i64::from(self.silent_del.mq),
+            i64::from(self.silent_del.count),
+        );
+        pct(self.del_qual, self.mq_sum - mq).max(pct(self.deletions, self.depth() - count))
     }
     pub fn qual_pct(&self) -> i64 {
         let (_, max, total) = self.qual_sum.max_base();
@@ -113,7 +141,7 @@ impl PileUp {
 
     pub fn base_call(&self, old_indel: bool) -> BaseCall<'_> {
         let n = self.count();
-        let [base_index, alt_base_index, ..] = if self.q_sum > 0 {
+        let [base_index, alt_base_index, ..] = if self.qual_sum.sum() > 0 {
             self.qual_sum.order()
         } else {
             self.base_count.order()
@@ -139,7 +167,7 @@ impl PileUp {
         let (deletion, homo_indel) = if insertion.is_empty() {
             self.deletion_call(old_indel)
         } else {
-            (&[][..], homo_insert)
+            (None, homo_insert)
         };
         BaseCall {
             n,
@@ -150,24 +178,27 @@ impl PileUp {
             homo: homo_score >= hetero_score,
             score,
             insertion,
-            deletion,
+            deletion: deletion.map_or(&[], |event| &event.bases),
+            deletion_before: deletion.map_or(0, |event| event.before),
             homo_indel,
         }
     }
 
     pub fn insert_call(&self, old_indel: bool) -> (&[u8], bool) {
         if self.insertions > 2 && self.insertions > self.deletions {
-            self.het_indel_call(&self.insertion_list, self.ins_pct(), old_indel)
+            let (event, homo) =
+                self.het_indel_call(&self.insertion_list, self.ins_pct(), old_indel);
+            (event.map_or(&[], |event| &event[..]), homo)
         } else {
             (b"", true)
         }
     }
 
-    pub fn deletion_call(&self, old_indel: bool) -> (&[u8], bool) {
+    pub fn deletion_call(&self, old_indel: bool) -> (Option<&Deletion>, bool) {
         if self.deletions > 2 && self.deletions > self.insertions {
             self.het_indel_call(&self.deletion_list, self.del_pct(), old_indel)
         } else {
-            (b"", true)
+            (None, true)
         }
     }
 
@@ -182,7 +213,9 @@ impl PileUp {
         if self.depth() < MIN_MIN_DEPTH || percent < 33 || list.is_empty() {
             return b"";
         }
-        let (event, count) = indel_winner(list);
+        let Some((event, count)) = indel_winner(list) else {
+            return b"";
+        };
         if count >= list.len() / 2 && percent >= 50 - event.len() as i64 {
             event
         } else {
@@ -190,35 +223,37 @@ impl PileUp {
         }
     }
 
-    pub fn het_indel_call<'a>(
+    pub fn het_indel_call<'a, T: IndelEvent>(
         &self,
-        list: &'a [Vec<u8>],
+        list: &'a [T],
         percent: i64,
         old_indel: bool,
-    ) -> (&'a [u8], bool) {
+    ) -> (Option<&'a T>, bool) {
         if self.depth() < MIN_MIN_DEPTH || percent < 5 || list.is_empty() {
-            return (b"", true);
+            return (None, true);
         }
-        let (event, count) = indel_winner(list);
-        if count < 2 || count <= list.len() / 2 || event.contains(&b'N') {
-            return (b"", true);
+        let Some((event, count)) = indel_winner(list) else {
+            return (None, true);
+        };
+        if count < 2 || count <= list.len() / 2 || event.has_n() {
+            return (None, true);
         }
         if old_indel {
             return if percent >= 33 && percent >= 50 - event.len() as i64 {
-                (event, true)
+                (Some(event), true)
             } else {
-                (b"", true)
+                (None, true)
             };
         }
         let middle = (45 - event.len() as i64).max(10);
         let low = middle / 2;
         let high = middle + middle - low;
         if percent > high {
-            (event, true)
+            (Some(event), true)
         } else if percent >= low {
-            (event, false)
+            (Some(event), false)
         } else {
-            (b"", true)
+            (None, true)
         }
     }
 }
@@ -274,15 +309,52 @@ impl fmt::Display for PileUpDescription<'_> {
     }
 }
 
-fn indel_winner(events: &[Vec<u8>]) -> (&[u8], usize) {
-    let mut counts = BTreeMap::<&[u8], usize>::new();
+/// The part of a deletion that lies inside a region.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Deletion {
+    /// Number of deleted bases before the region.
+    pub before: usize,
+    pub bases: Vec<u8>,
+    /// Number of deleted bases after the region.
+    pub after: usize,
+    /// Whether any deleted base is an N, also outside the region.
+    pub has_n: bool,
+}
+
+/// An inserted or deleted sequence. Every part of a deletion counts with the
+/// length of the whole, so that all regions make the same call.
+pub trait IndelEvent: Ord {
+    fn len(&self) -> usize;
+    fn has_n(&self) -> bool;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl IndelEvent for Vec<u8> {
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+    fn has_n(&self) -> bool {
+        self.contains(&b'N')
+    }
+}
+
+impl IndelEvent for Deletion {
+    fn len(&self) -> usize {
+        self.before + self.bases.len() + self.after
+    }
+    fn has_n(&self) -> bool {
+        self.has_n
+    }
+}
+
+fn indel_winner<T: Ord>(events: &[T]) -> Option<(&T, usize)> {
+    let mut counts = BTreeMap::<&T, usize>::new();
     for event in events {
         *counts.entry(event).or_default() += 1;
     }
-    counts
-        .into_iter()
-        .max_by_key(|&(_, count)| count)
-        .unwrap_or_default()
+    counts.into_iter().max_by_key(|&(_, count)| count)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -295,7 +367,10 @@ pub struct BaseCall<'a> {
     pub homo: bool,
     pub score: i64,
     pub insertion: &'a [u8],
+    /// The deleted bases inside this region.
     pub deletion: &'a [u8],
+    /// Number of bases of the same deletion before this region.
+    pub deletion_before: usize,
     pub homo_indel: bool,
 }
 

@@ -2,7 +2,7 @@
 
 A Rust translation of [Broad Institute Pilon v1.24](https://github.com/broadinstitute/pilon/tree/3d36fdca76d200a2dacf1114c8ce1a0ae5a30911)
 (`3d36fdc`) for polishing genome assemblies with aligned reads. It provides
-a Clap CLI and a Rust library, and uses noodles to read indexed BAM and FASTA.
+a Clap CLI and a Rust library, and uses noodles to read indexed BAM.
 
 * 2026-12-13 — Moved out of the Shovill workspace into a standalone Cargo package.
 
@@ -82,11 +82,15 @@ can interleave. A single processing region offers no region-level concurrency.
 | `Vcf.scala` | `vcf.rs` |
 | `Version.scala` | `version.rs` |
 
-`src/lib.rs` and `src/bin/pilon.rs` are Cargo entry points. The `--threads` option prints the v1.24 deprecation notice. The standard Rust tests require no JVM or external BAM tools.
+`bam_input.rs` holds the checked BAM and index readers that htsjdk provides upstream. `alignment_batch.rs` holds typed alignments for library callers and has no upstream counterpart. `src/lib.rs` and `src/bin/pilon.rs` are Cargo entry points. The `--threads` option prints the v1.24 deprecation notice. The standard Rust tests require no JVM or external BAM tools.
 
 ## Compatibility
 
-Gap and circular patch candidates are deduplicated in discovery order. The stable score sort then preserves the upstream tie order for Scala's small sets, up to four distinct candidates. With larger sets, Scala's hash iteration can choose a different patch when the scores tie. The Rust port keeps discovery order in those cases. BAM mate and scaffold maps also use deterministic Rust traversal, so hash-order ties in those paths can differ. The active pileup indel caller requires a strict majority of matching events.
+The port tracks Pilon 1.24, the latest upstream version. On valid input it aims
+for identical files, except where Pilon has a bug or its order varies between runs:
+
+* [Upstream bugs that are not reproduced](UPSTREAM_BUGS.md)
+* [Decisions to revisit](DECISIONS.md)
 
 The CLI keeps Pilon's tandem-repeat safety enabled. Library callers can set `Config::tr_safe` to false to use the alternate graph traversal already present in the Scala source.
 
