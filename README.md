@@ -100,7 +100,7 @@ unmodified Pilon 1.24 release. Medians of three runs on an Apple M5 Pro, 2026-12
 
 With `--fix bases`, both programs write identical sequences and changes. With `--fix all`, one
 base of the 4.55 Mb assembly differs. In the genome with 903 added errors, Pilon corrects 892
-and pilon-rs 897, because Pilon [applies five insertions twice](UPSTREAM_BUGS.md).
+and pilon-rs 897, because Pilon [applies five insertions twice](UPSTREAM_BUGS.md) (PILON-B001).
 
 Java ran with `-Xmx16G`. With less, Pilon needs somewhat less memory: 1.1 GB instead of 1.4 GB
 for the assembly with `-Xmx1G`. [How to repeat this](VERIFICATION.md#benchmark-on-real-reads)
@@ -111,6 +111,7 @@ The port tracks Pilon 1.24, the latest upstream version. On valid input it aims
 for identical files, except where Pilon has a bug or its order varies between runs:
 
 * [Upstream bugs that are not reproduced](UPSTREAM_BUGS.md)
+* [Other intended differences](DEVIATIONS.md)
 * [Decisions to revisit](DECISIONS.md)
 
 The CLI keeps Pilon's tandem-repeat safety enabled. Library callers can set `Config::tr_safe` to false to use the alternate graph traversal already present in the Scala source.

@@ -1,7 +1,8 @@
 # Decisions to revisit
 
 Choices made while hardening the port, where another answer would also be reasonable.
-Upstream bugs that were fixed are in [UPSTREAM_BUGS.md](UPSTREAM_BUGS.md).
+Upstream bugs that were fixed are in [UPSTREAM_BUGS.md](UPSTREAM_BUGS.md), and other intended
+differences from Pilon in [DEVIATIONS.md](DEVIATIONS.md).
 
 Only clear errors in the output are fixed. Weaknesses of Pilon's method are kept and listed
 here, because a better heuristic would make this another program.
@@ -25,24 +26,14 @@ here, because a better heuristic would make this another program.
 - A mapped read outweighs its unmapped mates in assembly, so one wrong base in it can keep a gap open.
 - Progress goes to standard output, also from the library. Write errors there, such as a closed pipe, are ignored.
 
-## Memory
-
-- Unlike Pilon, the VCF is written while polishing, each region as soon as it is finished, so pileups of finished regions need not stay in memory. A failed run can leave an incomplete VCF. The log lines about it come earlier.
-- The evidence for each base is freed as well when a region is finished, unless `--tracks` needs it. Library callers that read the vectors of `GenomeRegion` after polishing must use `process_regions` with `Options::tracks`; the in-memory functions do not keep them.
-
 ## Input handling
 
 - `validateinput` is not needed so far: no check costs measurable time.
 - BAM text headers are read leniently, as htsjdk does. Lines that break the SAM specification are skipped, and the binary dictionary is authoritative. Duplicate names in it are an error.
-- A record whose CIGAR and sequence lengths differ is an error. So are records over 256 MiB.
 - BGZF blocks and index positions are checked before noodles uses them, because it panics on bad ones. A BAM cut exactly between blocks and records looks complete, as it does to Pilon.
 - Indexes are checked before use. A custom `BinningIndex` passed to the library must hold valid bin numbers itself; only its geometry is checked.
-- `--K` is limited to 1,000,000 and `--mingap` to 100,000,000. Contigs can be up to about 2 billion bases.
-- A warning is logged when a contig has another length in the BAM header than in the genome. Pilon crashes if reads pass the end.
+- Contigs can be up to about 2 billion bases.
 - Gzipped FASTA must not be followed by padding.
-- SAM read dumps hold the same reads as Pilon's, but the order of tags and read groups and the text of floating-point tags can differ.
-- Blank lines in a `--targets` file are skipped. Pilon fails on them.
-- Unlike Pilon, an error in an existing `--targets` file is reported instead of treating the file name as a contig.
 
 ## Library
 
